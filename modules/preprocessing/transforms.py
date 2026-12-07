@@ -73,6 +73,6 @@ def wavelet_energy_maps(source, brain_mask, config: PreprocessingConfig):
     maps = []
     for detail in reversed(coefficients[1:]):
         energy = np.sqrt(sum(np.square(np.abs(x).astype(np.float32)) for x in detail.values()) + 1e-8)
-        energy = resize(energy, config.patch_size, order=1, mode="reflect", anti_aliasing=False, preserve_range=True)
+        energy = resize(energy, source.shape, order=1, mode="reflect", anti_aliasing=False, preserve_range=True)
         maps.append(normalize_in_brain(energy, brain_mask, config))
     return maps

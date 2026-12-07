@@ -1,0 +1,121 @@
+import csv
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+import nibabel as nib
+import numpy as np
+import torch
+
+from modules.preprocessing import discover_brats_cases
+from modules.preprocessing.dataset import BraTSPatchDataset, cache_case, load_cached_case, sample_patch_start
+from modules.preprocessing.pipeline import brain_bbox, preprocess_case_bbox
+from scripts.train import main, sliding_window_logits, to_native, window_starts
+
+SHAPE = (136, 144, 132)  # smaller than BraTS so the CPU test stays fast; each axis still >= the 128 patch
+
+
+def write_case(root, name, seed):
+    rng = np.random.default_rng(seed)
+    case_dir = Path(root) / name
+    case_dir.mkdir(parents=True)
+    brain = np.zeros(SHAPE, dtype=bool)
+    brain[20:110, 4:140, 10:120] = True  # y extent 136 > 128, so the sliding window needs 2 steps on that axis
+    for modality in ("t1", "t1ce", "t2", "flair"):
+        volume = np.where(brain, rng.uniform(100, 1000, SHAPE), 0).astype(np.float32)
+        nib.save(nib.Nifti1Image(volume, np.eye(4)), str(case_dir / f"{name}_{modality}.nii.gz"))
+    seg = np.zeros(SHAPE, dtype=np.float32)
+    seg[50:70, 60:85, 50:70] = 2
+    seg[55:65, 65:80, 55:65] = 1
+    seg[58:62, 70:75, 58:62] = 4
+    nib.save(nib.Nifti1Image(seg, np.eye(4)), str(case_dir / f"{name}_seg.nii.gz"))
+    return seg.astype(np.int64)
+
+
+class GeometryTests(unittest.TestCase):
+    def test_brain_bbox_grows_small_boxes_and_keeps_large_ones(self):
+        mask = np.zeros((240, 240, 155), dtype=bool)
+        mask[100:150, 20:220, 0:5] = True
+        box = brain_bbox(mask, (128, 128, 128))
+        self.assertEqual([high - low for low, high in box], [128, 200, 128])
+        self.assertEqual(box[1], (20, 220))
+        self.assertEqual(box[2], (0, 128))  # pushed inside the volume, not centred past the edge
+        self.assertTrue(box[0][0] <= 100 and box[0][1] >= 150)
+
+    def test_window_starts_cover_the_axis(self):
+        self.assertEqual(window_starts(128, 128, 64), [0])
+        self.assertEqual(window_starts(200, 128, 64), [0, 64, 72])
+
+    def test_sliding_window_stitches_exactly(self):
+        class FirstThree(torch.nn.Module):
+            def forward(self, x):
+                return x[:, :3]
+
+        image = np.random.default_rng(0).normal(size=(9, 20, 17, 12)).astype(np.float32)
+        logits = sliding_window_logits(FirstThree(), image, (8, 8, 8), 0.5, torch.device("cpu"), amp=False)
+        np.testing.assert_allclose(logits.numpy(), image[:3], rtol=1e-6)
+
+    def test_foreground_sampling_hits_tumor(self):
+        mask = np.zeros((160, 160, 160), dtype=np.uint8)
+        mask[150:155, 2:6, 80:84] = 4
+        rng = np.random.default_rng(0)
+        for _ in range(20):
+            start = sample_patch_start(mask, (128, 128, 128), rng, foreground_prob=1.0)
+            patch = mask[start[0]:start[0] + 128, start[1]:start[1] + 128, start[2]:start[2] + 128]
+            self.assertTrue(patch.any())
+            self.assertTrue(np.all(start >= 0) and np.all(start + 128 <= 160))
+
+
+class PipelineTests(unittest.TestCase):
+    def test_bbox_preprocessing_round_trips_to_native(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seg = write_case(tmp, "Case_000", 0)
+            case = discover_brats_cases(Path(tmp))[0]
+            image, mask, brain, meta = preprocess_case_bbox(case)
+            self.assertEqual(image.shape, (9, 128, 136, 128))
+            self.assertEqual(mask.shape, brain.shape)
+            np.testing.assert_array_equal(to_native(mask.astype(np.uint8), meta), seg)
+
+            cache_case(case, Path(tmp) / "cache")
+            cached_image, cached_mask, cached_brain, cached_meta = load_cached_case("Case_000", Path(tmp) / "cache")
+            self.assertEqual(cached_image.dtype, np.float16)
+            np.testing.assert_array_equal(cached_mask, mask)
+            self.assertEqual(cached_meta["bbox"], [list(b) for b in meta["bbox"]])
+            item = BraTSPatchDataset(["Case_000"], Path(tmp) / "cache")[0]
+            self.assertEqual(tuple(item["image"].shape), (9, 128, 128, 128))
+            self.assertEqual(item["mask"].dtype, torch.int64)
+            del cached_image, cached_mask, cached_brain  # Windows cannot delete files that are still memory-mapped
+
+
+@unittest.skipUnless(torch.cuda.is_available() or os.environ.get("RUN_SLOW"),
+                     "~14 min on CPU; runs on GPU or with RUN_SLOW=1")
+class TrainSmokeTest(unittest.TestCase):
+    def test_train_resume_and_native_evaluation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            for i in range(3):
+                write_case(data, f"Case_{i:03d}", i)
+            folds = Path(tmp) / "folds.json"
+            folds.write_text(json.dumps({"folds": [["Case_000", "Case_001"], ["Case_002"]]}))
+            out = Path(tmp) / "out"
+            common = ["--data-root", str(data), "--folds-file", str(folds), "--fold", "1", "--cache-dir",
+                      str(Path(tmp) / "cache"), "--out-dir", str(out), "--workers", "0", "--val-every", "1"]
+
+            main(common + ["--epochs", "2", "--time-limit-hours", "0"])  # stops after epoch 1 on the time limit
+            self.assertEqual(torch.load(out / "last.pt", weights_only=False)["epoch"], 1)
+            self.assertFalse((out / "summary.json").exists())
+
+            main(common + ["--epochs", "2", "--resume", str(out / "last.pt")])
+            with (out / "history.csv").open() as handle:
+                history = list(csv.DictReader(handle))
+            self.assertEqual([row["epoch"] for row in history], ["1", "2"])
+            self.assertIn("val_dice_et", history[0])
+            summary = json.loads((out / "summary.json").read_text())
+            self.assertEqual(summary["n_cases"], 1)
+            self.assertIn("hd95_et", summary["metrics"])
+
+
+if __name__ == "__main__":
+    unittest.main()
