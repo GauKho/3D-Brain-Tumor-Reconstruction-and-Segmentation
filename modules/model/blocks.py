@@ -29,18 +29,15 @@ class ParallelConvolutionBlock(nn.Module):
         super().__init__()
         self.shared_conv = nn.Conv3d(in_channels, out_channels, 3, padding=1)
         self.activation = nn.LeakyReLU(0.1, inplace=True)
-        self.branches = nn.ModuleList(
-            [
-                nn.Conv3d(out_channels, out_channels, 1),
-                nn.Conv3d(out_channels, out_channels, 3, padding=1),
-                nn.Conv3d(out_channels, out_channels, 5, padding=2),
-            ]
-        )
+        # Names match the trained checkpoint and webapp/model.py (pc_block.conv1/3/5).
+        self.conv1 = nn.Conv3d(out_channels, out_channels, 1)
+        self.conv3 = nn.Conv3d(out_channels, out_channels, 3, padding=1)
+        self.conv5 = nn.Conv3d(out_channels, out_channels, 5, padding=2)
         self.pool = nn.MaxPool3d(2, stride=2)
 
     def forward_with_skip(self, x: torch.Tensor):
         skip = self.activation(self.shared_conv(x))
-        paths = [self.pool(self.activation(branch(skip))) for branch in self.branches]
+        paths = [self.pool(self.activation(conv(skip))) for conv in (self.conv1, self.conv3, self.conv5)]
         return skip, torch.cat(paths, dim=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
