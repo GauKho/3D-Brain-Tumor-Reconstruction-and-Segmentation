@@ -28,3 +28,41 @@ class WeightedRegionDiceLoss(nn.Module):
         denominator = pred.sum(dim=dims) + target.sum(dim=dims)
         loss = 1.0 - (2.0 * intersection + self.epsilon) / (denominator + self.epsilon)
         return (self.region_weights.to(logits.dtype) * loss.mean(dim=0)).sum()
+
+
+def sdf_l1_loss(pred_sdf, gt_sdf, clip, boundary_weight=0.0, sigma=2.0):
+    """L1 between predicted and clipped ground-truth SDF, both divided by clip (so ~[0, 1] like Dice).
+
+    boundary_weight > 0 up-weights voxels near the surface: w = 1 + boundary_weight * exp(-|gt| / sigma).
+    This is the dense-voxel version of OSS-Net's near-boundary point sampling (proposal, phase 1 step 3).
+    """
+    gt = gt_sdf.clamp(-clip, clip)
+    weights = 1.0 + boundary_weight * torch.exp(-gt.abs() / sigma)
+    return (weights * (pred_sdf - gt).abs()).sum() / (weights.sum() * clip)
+
+
+def eikonal_loss(pred_sdf, gt_sdf, clip):
+    """Mean (|grad f| - 1)^2 by central differences (voxel units), where the clipped GT is a true distance.
+
+    The band uses the GT (|gt| < clip - 1): beyond it the clipped target is flat, so asking |grad f| = 1
+    there would fight the L1 term.
+    """
+    f = pred_sdf
+    gx = (f[:, :, 2:, 1:-1, 1:-1] - f[:, :, :-2, 1:-1, 1:-1]) / 2
+    gy = (f[:, :, 1:-1, 2:, 1:-1] - f[:, :, 1:-1, :-2, 1:-1]) / 2
+    gz = (f[:, :, 1:-1, 1:-1, 2:] - f[:, :, 1:-1, 1:-1, :-2]) / 2
+    norm = torch.sqrt(gx ** 2 + gy ** 2 + gz ** 2 + 1e-8)
+    band = gt_sdf[:, :, 1:-1, 1:-1, 1:-1].abs() < clip - 1
+    if not band.any():
+        return pred_sdf.sum() * 0.0
+    return ((norm - 1.0) ** 2)[band].mean()
+
+
+def sdf_mask_consistency_loss(pred_sdf, mask_logits, kappa=3.0):
+    """Dual-Task Consistency (Luo et al., AAAI 2021): L1 between smooth Heaviside of the SDF and mask probability."""
+    return (torch.sigmoid(-kappa * pred_sdf) - torch.sigmoid(mask_logits)).abs().mean()
+
+
+def boundary_loss(mask_logits, gt_sdf, clip):
+    """Kervadec et al. boundary loss: mean(p * phi_gt), phi negative inside; phi clipped and divided by clip."""
+    return (torch.sigmoid(mask_logits) * gt_sdf.clamp(-clip, clip) / clip).mean()

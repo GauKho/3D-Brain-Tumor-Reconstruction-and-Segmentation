@@ -116,6 +116,27 @@ class TrainSmokeTest(unittest.TestCase):
             self.assertEqual(summary["n_cases"], 1)
             self.assertIn("hd95_et", summary["metrics"])
 
+    def test_dprime_config_logs_sdf_terms_and_meshes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            for i in range(3):
+                write_case(data, f"Case_{i:03d}", i)
+            folds = Path(tmp) / "folds.json"
+            folds.write_text(json.dumps({"folds": [["Case_000", "Case_001"], ["Case_002"]]}))
+            out = Path(tmp) / "out"
+            main(["--data-root", str(data), "--folds-file", str(folds), "--fold", "1", "--cache-dir",
+                  str(Path(tmp) / "cache"), "--out-dir", str(out), "--workers", "0", "--val-every", "1",
+                  "--epochs", "1", "--config", "Dp", "--aux-warmup", "0"])
+            with (out / "history.csv").open() as handle:
+                row = next(csv.DictReader(handle))
+            for name in ("loss_dice", "loss_sdf", "loss_eik", "loss_cons", "loss_boundary", "val_sdf_dice_wt"):
+                self.assertNotEqual(row[name], "", name)
+            summary = json.loads((out / "summary.json").read_text())
+            self.assertEqual(summary["config"], "Dp")
+            self.assertIn("mesh_vertices_wt", summary["metrics"])
+            state = torch.load(out / "last.pt", weights_only=False)
+            self.assertTrue(state["config"]["model"]["sdf_head"])
+
 
 if __name__ == "__main__":
     unittest.main()

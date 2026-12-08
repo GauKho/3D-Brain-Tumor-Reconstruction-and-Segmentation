@@ -8,6 +8,14 @@ native 240x240x155 space before scoring with BraTS conventions.
 Optimisation matches the original notebook: AdamW lr 1e-4, weight decay 1e-5, cosine to 1e-6,
 batch 2, AMP, grad clip 1.0, region Dice with ET weight x1.1, seed 42.
 
+Configurations (--config, proposal "Thiết kế thí nghiệm"; any loss weight can be overridden on the CLI):
+    B       mask head, region Dice                       (baseline)
+    B-lite  B with depthwise 5^3 + pointwise, conv before upsample in decoders 1-2
+    C       B + SDF head, plain L1 on the SDF
+    D       C + near-boundary weights + eikonal          (mesh from the SDF)
+    Dp      D + SDF-mask consistency + boundary loss     (D' in the proposal)
+Auxiliary loss weights ramp up linearly over --aux-warmup epochs.
+
 The reported model is the last epoch: the held-out fold is the test set, so it is never used to pick a
 checkpoint (validation Dice every --val-every epochs is logged for monitoring only).
 
@@ -27,19 +35,39 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 import torch
+from skimage.measure import marching_cubes
 from skimage.transform import resize
 from torch.utils.data import DataLoader, Dataset
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from modules.evaluation_metrics import compute_case_metrics, logits_to_brats_labels, summarize  # noqa: E402
-from modules.model import LATUPNet, WeightedRegionDiceLoss  # noqa: E402
+from modules.evaluation_metrics import compute_case_metrics, dice_binary, logits_to_brats_labels, summarize  # noqa: E402
+from modules.evaluation_metrics.metrics import region_masks_from_labels  # noqa: E402
+from modules.model import (  # noqa: E402
+    LATUPNet,
+    WeightedRegionDiceLoss,
+    boundary_loss,
+    eikonal_loss,
+    sdf_l1_loss,
+    sdf_mask_consistency_loss,
+)
 from modules.preprocessing import PreprocessingConfig, discover_brats_cases  # noqa: E402
 from modules.preprocessing.dataset import BraTSPatchDataset, cache_case, load_cached_case  # noqa: E402
 
 REGIONS = ("wt", "tc", "et")
 THRESHOLDS = (0.5, 0.5, 0.5)
+# Initial values from the proposal (T = 10 voxels, lambda_sdf = 1, lambda_eik = 0.1); tune on fold 0.
+PRESETS = {
+    "B": {},
+    "B-lite": {"lite": True},
+    "C": {"sdf_head": True, "lambda_sdf": 1.0},
+    "D": {"sdf_head": True, "lambda_sdf": 1.0, "boundary_weight": 4.0, "lambda_eik": 0.1},
+    "Dp": {"sdf_head": True, "lambda_sdf": 1.0, "boundary_weight": 4.0, "lambda_eik": 0.1,
+           "lambda_cons": 1.0, "lambda_boundary": 0.1},
+}
+LOSS_DEFAULTS = {"lite": False, "sdf_head": False, "lambda_sdf": 0.0, "boundary_weight": 0.0, "lambda_eik": 0.0,
+                 "lambda_cons": 0.0, "lambda_boundary": 0.0}
 
 
 class _CacheJobs(Dataset):
@@ -76,8 +104,7 @@ def sliding_window_logits(model, image, patch_size, overlap, device, amp):
     """Average logits of overlapping patches over a whole [C, D, H, W] volume (each axis >= patch)."""
     shape = image.shape[1:]
     steps = [max(1, int(p * (1 - overlap))) for p in patch_size]
-    total = torch.zeros((3, *shape), device=device)
-    count = torch.zeros(shape, device=device)
+    total, count = None, torch.zeros(shape, device=device)
     volume = torch.from_numpy(np.asarray(image, dtype=np.float32))
     # shortcut: uniform averaging, not nnU-Net's Gaussian weighting; switch if patch borders show seams.
     for z in window_starts(shape[0], patch_size[0], steps[0]):
@@ -87,6 +114,8 @@ def sliding_window_logits(model, image, patch_size, overlap, device, amp):
                 batch = volume[(slice(None), *region)].unsqueeze(0).to(device, non_blocking=True)
                 with torch.autocast(device_type=device.type, enabled=amp):
                     logits = model(batch)
+                if total is None:
+                    total = torch.zeros((logits.shape[1], *shape), device=device)
                 total[(slice(None), *region)] += logits[0].float()
                 count[region] += 1
     return total / count
@@ -103,11 +132,25 @@ def to_native(labels, meta):
 
 
 def predict_case(model, case_id, args, device):
+    """Labels from the mask head; plus the predicted SDF [3, ...] (numpy, voxels) when the model has an SDF head."""
     image, mask, brain, meta = load_cached_case(case_id, args.cache_dir)
-    logits = sliding_window_logits(model, image, args.patch_size, args.overlap, device, args.amp)
-    labels = logits_to_brats_labels(logits.unsqueeze(0), *THRESHOLDS)[0].cpu().numpy().astype(np.uint8)
+    output = sliding_window_logits(model, image, args.patch_size, args.overlap, device, args.amp)
+    labels = logits_to_brats_labels(output[:3].unsqueeze(0), *THRESHOLDS)[0].cpu().numpy().astype(np.uint8)
     labels[~np.asarray(brain)] = 0
-    return labels, np.asarray(mask), meta
+    sdf = output[3:].cpu().numpy() if output.shape[0] > 3 else None
+    return labels, np.asarray(mask), meta, sdf
+
+
+def sdf_metrics(sdf, mask, with_mesh):
+    """Dice of the SDF's interior (f < 0) against the GT region, and the vertex count of its zero-level mesh."""
+    row = {}
+    for index, (region, target) in enumerate(region_masks_from_labels(mask.astype(np.int64)).items()):
+        key = region.lower()
+        row[f"sdf_dice_{key}"] = dice_binary(sdf[index] < 0, target)
+        if with_mesh:
+            crosses_zero = sdf[index].min() < 0 < sdf[index].max()
+            row[f"mesh_vertices_{key}"] = len(marching_cubes(sdf[index], level=0.0)[0]) if crosses_zero else 0
+    return row
 
 
 def evaluate(model, cases, args, device, native):
@@ -116,13 +159,15 @@ def evaluate(model, cases, args, device, native):
     rows = []
     for index, case in enumerate(cases, 1):
         started = time.perf_counter()
-        labels, mask, meta = predict_case(model, case["case_id"], args, device)
+        labels, mask, meta, sdf = predict_case(model, case["case_id"], args, device)
         if native:
             seg = np.rint(nib.load(case["seg"]).get_fdata(dtype=np.float32)).astype(np.int64)
             seg[~np.isin(seg, [0, 1, 2, 4])] = 0
             row = compute_case_metrics(to_native(labels, meta).astype(np.int64), seg, meta["spacing"], compute_hd95=True)
         else:
             row = compute_case_metrics(labels.astype(np.int64), mask.astype(np.int64))
+        if sdf is not None:
+            row.update(sdf_metrics(sdf, mask, with_mesh=native))
         row = {"case_id": case["case_id"], **row, "seconds": round(time.perf_counter() - started, 2)}
         rows.append(row)
         if native:
@@ -132,7 +177,7 @@ def evaluate(model, cases, args, device, native):
 
 
 def summarize_rows(rows):
-    metrics = [key for key in rows[0] if key.startswith(("dice_", "hd95_"))]
+    metrics = [key for key in rows[0] if key.startswith(("dice_", "hd95_", "sdf_dice_", "mesh_vertices_"))]
     summary = {"n_cases": len(rows), "metrics": {key: summarize([row[key] for row in rows]) for key in metrics}}
     summary["empty_cases"] = {
         region: {"gt_empty": sum(row[f"gt_empty_{region}"] for row in rows),
@@ -172,7 +217,8 @@ def checkpoint_dict(model, optimizer, scheduler, scaler, epoch, history, args):
         "epoch": epoch, "history": history,
         "config": {**{f"{r}_threshold": t for r, t in zip(REGIONS, THRESHOLDS)},
                    "preprocessing": "brain_bbox_sliding_window", "patch_size": list(args.patch_size),
-                   "overlap": args.overlap, "input_channels": 9, "fold": args.fold,
+                   "overlap": args.overlap, "input_channels": 9, "fold": args.fold, "train_config": args.config,
+                   "model": {"sdf_head": args.sdf_head, "sdf_clip": args.sdf_clip, "lite": args.lite},
                    "args": {k: v for k, v in vars(args).items() if k != "patch_size"}},
     }
 
@@ -184,6 +230,15 @@ def parse_args(argv=None):
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--cache-dir", required=True, help="local disk with ~25 GB free, e.g. /tmp/brats_cache")
     parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--config", choices=sorted(PRESETS), default="B")
+    parser.add_argument("--lambda-sdf", type=float, help="weight of the L1 SDF loss (preset default)")
+    parser.add_argument("--boundary-weight", type=float, help="near-boundary up-weighting in the SDF loss")
+    parser.add_argument("--lambda-eik", type=float, help="eikonal weight")
+    parser.add_argument("--lambda-cons", type=float, help="SDF-mask consistency weight (D')")
+    parser.add_argument("--lambda-boundary", type=float, help="boundary loss weight (D')")
+    parser.add_argument("--sdf-clip", type=float, default=10.0, help="T: SDF clip in voxels")
+    parser.add_argument("--kappa", type=float, default=3.0, help="Heaviside slope in the consistency loss")
+    parser.add_argument("--aux-warmup", type=int, default=5, help="epochs to ramp auxiliary loss weights from 0")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -204,7 +259,32 @@ def parse_args(argv=None):
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args(argv)
     args.patch_size = tuple(PreprocessingConfig().patch_size)
+    for key, value in {**LOSS_DEFAULTS, **PRESETS[args.config]}.items():
+        if getattr(args, key, None) is None:
+            setattr(args, key, value)
+    if args.lambda_sdf or args.lambda_eik or args.lambda_cons:
+        args.sdf_head = True
     return args
+
+
+def compute_loss(output, batch, criterion, args, ramp):
+    """Region Dice on the mask logits plus the configured SDF terms; returns (total, {name: value})."""
+    logits = output[:, :3]
+    dice = criterion(logits, batch["mask"])
+    terms = {"dice": dice}
+    if args.sdf_head or args.lambda_boundary:
+        gt_sdf = batch["sdf"]
+        pred_sdf = output[:, 3:].float() if args.sdf_head else None
+        if args.lambda_sdf:
+            terms["sdf"] = args.lambda_sdf * sdf_l1_loss(pred_sdf, gt_sdf, args.sdf_clip, args.boundary_weight)
+        if args.lambda_eik:
+            terms["eik"] = args.lambda_eik * eikonal_loss(pred_sdf, gt_sdf, args.sdf_clip)
+        if args.lambda_cons:
+            terms["cons"] = args.lambda_cons * sdf_mask_consistency_loss(pred_sdf, logits.float(), args.kappa)
+        if args.lambda_boundary:
+            terms["boundary"] = args.lambda_boundary * boundary_loss(logits.float(), gt_sdf, args.sdf_clip)
+    total = dice + ramp * sum(value for name, value in terms.items() if name != "dice")
+    return total, {name: float(value.detach()) for name, value in terms.items()}
 
 
 def main(argv=None):
@@ -220,14 +300,16 @@ def main(argv=None):
     out_dir.mkdir(parents=True, exist_ok=True)
 
     train_cases, val_cases = split_cases(args)
-    print(f"fold {args.fold}: {len(train_cases)} train / {len(val_cases)} held-out cases, device {device}, amp {args.amp}")
+    print(f"config {args.config}, fold {args.fold}: {len(train_cases)} train / {len(val_cases)} held-out cases, "
+          f"device {device}, amp {args.amp}")
     build_cache(train_cases + val_cases, args.cache_dir, args.workers)
 
     loader = DataLoader(
         BraTSPatchDataset([c["case_id"] for c in train_cases], args.cache_dir, args.patch_size, args.foreground_prob),
         batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=device.type == "cuda",
         persistent_workers=args.workers > 0, generator=torch.Generator().manual_seed(args.seed))
-    model = LATUPNet(in_channels=9, num_classes=3, use_se=True, dropout_rate=0.2).to(device)
+    model = LATUPNet(in_channels=9, num_classes=3, use_se=True, dropout_rate=0.2,
+                     sdf_head=args.sdf_head, sdf_clip=args.sdf_clip, lite=args.lite).to(device)
     criterion = WeightedRegionDiceLoss(et_weight_multiplier=args.et_weight).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.eta_min)
@@ -246,26 +328,29 @@ def main(argv=None):
     for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         epoch_started = time.perf_counter()
-        losses = []
+        losses, parts = [], []
+        ramp = min(1.0, epoch / args.aux_warmup) if args.aux_warmup else 1.0
         for batch in loader:
-            images = batch["image"].to(device, non_blocking=True)
-            masks = batch["mask"].to(device, non_blocking=True)
+            batch = {key: value.to(device, non_blocking=True) for key, value in batch.items()}
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, enabled=args.amp):
-                loss = criterion(model(images), masks)
+            with torch.autocast(device_type=device.type, enabled=args.amp):  # keeps Dice sums in fp32
+                loss, terms = compute_loss(model(batch["image"]), batch, criterion, args, ramp)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             scaler.step(optimizer)
             scaler.update()
             losses.append(loss.item())
+            parts.append(terms)
         scheduler.step()
         row = {"epoch": epoch, "train_loss": float(np.mean(losses)), "lr": optimizer.param_groups[0]["lr"],
-               "train_seconds": round(time.perf_counter() - epoch_started, 1)}
+               "train_seconds": round(time.perf_counter() - epoch_started, 1), "aux_ramp": ramp,
+               **{f"loss_{name}": float(np.mean([p[name] for p in parts])) for name in parts[0]}}
         if args.val_every and (epoch % args.val_every == 0 or epoch == args.epochs):
             val_started = time.perf_counter()
             val_rows = evaluate(model, val_cases, args, device, native=False)
-            row.update({f"val_dice_{r}": float(np.mean([v[f"dice_{r}"] for v in val_rows])) for r in REGIONS})
+            row.update({f"val_{k}": float(np.mean([v[k] for v in val_rows]))
+                        for k in val_rows[0] if k.startswith(("dice_", "sdf_dice_"))})
             row["val_seconds"] = round(time.perf_counter() - val_started, 1)
         history.append(row)
         print(json.dumps(row), flush=True)
@@ -281,7 +366,7 @@ def main(argv=None):
 
     rows = evaluate(model, val_cases, args, device, native=True)
     write_csv(out_dir / "per_case.csv", rows)
-    summary = {**summarize_rows(rows), "fold": args.fold, "epochs": args.epochs, "checkpoint": "last.pt (final epoch)",
+    summary = {**summarize_rows(rows), "config": args.config, "fold": args.fold, "epochs": args.epochs, "checkpoint": "last.pt (final epoch)",
                "protocol": "native space, BraTS empty-case conventions, sliding window over brain bbox"}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))

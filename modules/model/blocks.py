@@ -25,14 +25,20 @@ class SqueezeExcitation(nn.Module):
 
 
 class ParallelConvolutionBlock(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int):
+    def __init__(self, in_channels: int, out_channels: int, lite=False):
         super().__init__()
         self.shared_conv = nn.Conv3d(in_channels, out_channels, 3, padding=1)
         self.activation = nn.LeakyReLU(0.1, inplace=True)
         # Names match the trained checkpoint and webapp/model.py (pc_block.conv1/3/5).
         self.conv1 = nn.Conv3d(out_channels, out_channels, 1)
         self.conv3 = nn.Conv3d(out_channels, out_channels, 3, padding=1)
-        self.conv5 = nn.Conv3d(out_channels, out_channels, 5, padding=2)
+        if lite:  # B-lite: depthwise 5^3 + pointwise, ~25x fewer MACs than the full 5^3 conv at 128^3
+            self.conv5 = nn.Sequential(
+                nn.Conv3d(out_channels, out_channels, 5, padding=2, groups=out_channels),
+                nn.Conv3d(out_channels, out_channels, 1),
+            )
+        else:
+            self.conv5 = nn.Conv3d(out_channels, out_channels, 5, padding=2)
         self.pool = nn.MaxPool3d(2, stride=2)
 
     def forward_with_skip(self, x: torch.Tensor):
@@ -64,8 +70,10 @@ class EncoderBlock(nn.Module):
 
 
 class DecoderBlock(nn.Module):
-    def __init__(self, in_channels: int, skip_channels: int, out_channels: int, use_se=True, dropout_rate=0.2):
+    def __init__(self, in_channels: int, skip_channels: int, out_channels: int, use_se=True, dropout_rate=0.2,
+                 conv_before_upsample=False):
         super().__init__()
+        self.conv_before_upsample = conv_before_upsample  # B-lite: run conv1 at the lower resolution
         self.conv1 = nn.Conv3d(in_channels, out_channels, 3, padding=1)
         self.norm1 = nn.InstanceNorm3d(out_channels, affine=True)
         self.se = SqueezeExcitation(out_channels) if use_se else nn.Identity()
@@ -75,8 +83,12 @@ class DecoderBlock(nn.Module):
         self.dropout = nn.Dropout3d(dropout_rate)
 
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
-        x = F.interpolate(x, scale_factor=2, mode="trilinear", align_corners=False)
-        x = self.se(self.activation(self.norm1(self.conv1(x))))
+        if self.conv_before_upsample:
+            x = self.se(self.activation(self.norm1(self.conv1(x))))
+            x = F.interpolate(x, scale_factor=2, mode="trilinear", align_corners=False)
+        else:
+            x = F.interpolate(x, scale_factor=2, mode="trilinear", align_corners=False)
+            x = self.se(self.activation(self.norm1(self.conv1(x))))
         if x.shape[2:] != skip.shape[2:]:
             skip = F.interpolate(skip, size=x.shape[2:], mode="trilinear", align_corners=False)
         x = torch.cat([x, skip], dim=1)
