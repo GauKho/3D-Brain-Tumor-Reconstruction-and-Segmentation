@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import nibabel as nib
 import numpy as np
@@ -12,7 +13,8 @@ import torch
 from modules.preprocessing import discover_brats_cases
 from modules.preprocessing.dataset import BraTSPatchDataset, cache_case, load_cached_case, sample_patch_start
 from modules.preprocessing.pipeline import brain_bbox, preprocess_case_bbox
-from scripts.train import main, sliding_window_logits, to_native, window_starts
+from modules.model import WeightedRegionDiceLoss
+from scripts.train import compute_loss, main, sliding_window_logits, to_native, window_starts
 
 SHAPE = (136, 144, 132)  # smaller than BraTS so the CPU test stays fast; each axis still >= the 128 patch
 
@@ -66,6 +68,26 @@ class GeometryTests(unittest.TestCase):
             patch = mask[start[0]:start[0] + 128, start[1]:start[1] + 128, start[2]:start[2] + 128]
             self.assertTrue(patch.any())
             self.assertTrue(np.all(start >= 0) and np.all(start + 128 <= 160))
+
+
+class LossTests(unittest.TestCase):
+    def test_mask_loss_penalises_regions_flooding_a_patch_that_lacks_them(self):
+        # Dice alone scores this patch identically whether TC/ET are off or everywhere (phase-1 v1 flooding).
+        mask = torch.zeros(1, 32, 32, 32, dtype=torch.long)
+        mask[0, 8:16, 8:16, 8:16] = 2  # WT only
+        args = SimpleNamespace(sdf_head=False, lambda_boundary=0.0)
+        losses, grads = [], []
+        for inner in (-6.0, 6.0):
+            logits = torch.full((1, 3, 32, 32, 32), -6.0)
+            logits[0, 0, 8:16, 8:16, 8:16] = 6.0
+            logits[:, 1:] = inner
+            logits.requires_grad_()
+            total, _ = compute_loss(logits, {"mask": mask}, WeightedRegionDiceLoss(), args, ramp=1.0)
+            total.backward()
+            losses.append(float(total))
+            grads.append(float(logits.grad[:, 1:].abs().max()))
+        self.assertGreater(losses[1], losses[0] + 1.0)
+        self.assertGreater(grads[1], 1e-8)
 
 
 class PipelineTests(unittest.TestCase):
@@ -129,7 +151,7 @@ class TrainSmokeTest(unittest.TestCase):
                   "--epochs", "1", "--config", "Dp", "--aux-warmup", "0"])
             with (out / "history.csv").open() as handle:
                 row = next(csv.DictReader(handle))
-            for name in ("loss_dice", "loss_sdf", "loss_eik", "loss_cons", "loss_boundary", "val_sdf_dice_wt"):
+            for name in ("loss_dice", "loss_bce", "loss_sdf", "loss_eik", "loss_cons", "loss_boundary", "val_sdf_dice_wt"):
                 self.assertNotEqual(row[name], "", name)
             summary = json.loads((out / "summary.json").read_text())
             self.assertEqual(summary["config"], "Dp")

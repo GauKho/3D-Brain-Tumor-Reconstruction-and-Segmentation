@@ -7,9 +7,11 @@ native 240x240x155 space before scoring with BraTS conventions.
 
 Optimisation matches the original notebook: AdamW lr 1e-4, weight decay 1e-5, cosine to 1e-6,
 batch 2, AMP, grad clip 1.0, region Dice with ET weight x1.1, seed 42.
+The mask loss adds per-voxel BCE to the Dice: per-patch Dice alone gives no gradient against false positives
+in a patch that lacks the region, so TC/ET could flood the background (phase-1 v1 failure).
 
 Configurations (--config, proposal "Thiết kế thí nghiệm"; any loss weight can be overridden on the CLI):
-    B       mask head, region Dice                       (baseline)
+    B       mask head, region Dice + BCE                 (baseline)
     B-lite  B with depthwise 5^3 + pointwise, conv before upsample in decoders 1-2
     C       B + SDF head, plain L1 on the SDF
     D       C + near-boundary weights + eikonal          (mesh from the SDF)
@@ -35,6 +37,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 import torch
+import torch.nn.functional as F
 from skimage.measure import marching_cubes
 from skimage.transform import resize
 from torch.utils.data import DataLoader, Dataset
@@ -47,6 +50,7 @@ from modules.evaluation_metrics.metrics import region_masks_from_labels  # noqa:
 from modules.model import (  # noqa: E402
     LATUPNet,
     WeightedRegionDiceLoss,
+    brats_labels_to_regions,
     boundary_loss,
     eikonal_loss,
     sdf_l1_loss,
@@ -268,10 +272,11 @@ def parse_args(argv=None):
 
 
 def compute_loss(output, batch, criterion, args, ramp):
-    """Region Dice on the mask logits plus the configured SDF terms; returns (total, {name: value})."""
+    """Region Dice + BCE on the mask logits plus the configured SDF terms; returns (total, {name: value})."""
     logits = output[:, :3]
     dice = criterion(logits, batch["mask"])
-    terms = {"dice": dice}
+    bce = F.binary_cross_entropy_with_logits(logits.float(), brats_labels_to_regions(batch["mask"]).to(logits.device))
+    terms = {"dice": dice, "bce": bce}
     if args.sdf_head or args.lambda_boundary:
         gt_sdf = batch["sdf"]
         pred_sdf = output[:, 3:].float() if args.sdf_head else None
@@ -283,7 +288,7 @@ def compute_loss(output, batch, criterion, args, ramp):
             terms["cons"] = args.lambda_cons * sdf_mask_consistency_loss(pred_sdf, logits.float(), args.kappa)
         if args.lambda_boundary:
             terms["boundary"] = args.lambda_boundary * boundary_loss(logits.float(), gt_sdf, args.sdf_clip)
-    total = dice + ramp * sum(value for name, value in terms.items() if name != "dice")
+    total = dice + bce + ramp * sum(value for name, value in terms.items() if name not in ("dice", "bce"))
     return total, {name: float(value.detach()) for name, value in terms.items()}
 
 
