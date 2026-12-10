@@ -1,5 +1,6 @@
 """Convert nested region predictions to the BraTS label convention."""
 
+import numpy as np
 import torch
 
 
@@ -25,4 +26,14 @@ def logits_to_brats_labels(
     labels[wt] = 2
     labels[tc] = 1
     labels[et] = 4
+    return labels
+
+
+def relabel_small_et(labels: np.ndarray, min_voxels: int) -> np.ndarray:
+    """Config E (Huang 2021): a case predicting fewer than `min_voxels` ET voxels has its ET relabelled TC (4 -> 1).
+
+    WT and TC are unchanged; only the ET region can become empty.
+    """
+    if 0 < (labels == 4).sum() < min_voxels:
+        labels = np.where(labels == 4, 1, labels).astype(labels.dtype)
     return labels

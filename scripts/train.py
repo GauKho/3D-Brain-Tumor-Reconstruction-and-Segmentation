@@ -167,7 +167,9 @@ def evaluate(model, cases, args, device, native):
         if native:
             seg = np.rint(nib.load(case["seg"]).get_fdata(dtype=np.float32)).astype(np.int64)
             seg[~np.isin(seg, [0, 1, 2, 4])] = 0
-            row = compute_case_metrics(to_native(labels, meta).astype(np.int64), seg, meta["spacing"], compute_hd95=True)
+            native_labels = to_native(labels, meta).astype(np.int64)
+            row = compute_case_metrics(native_labels, seg, meta["spacing"], compute_hd95=True)
+            row["pred_voxels_et"] = int((native_labels == 4).sum())  # lets ET post-processing be tuned offline
         else:
             row = compute_case_metrics(labels.astype(np.int64), mask.astype(np.int64))
         if sdf is not None:
