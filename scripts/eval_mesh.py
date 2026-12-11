@@ -46,7 +46,7 @@ PAIRED_METRICS = ("surface_dice_1mm", "surface_dice_2mm", "assd", "hd95_surface"
 def load_checkpoint(path, device):
     state = torch.load(path, map_location=device, weights_only=False)
     config = state["config"]["model"]
-    model = LATUPNet(in_channels=9, num_classes=3, use_se=True, dropout_rate=0.2, **config)
+    model = LATUPNet(num_classes=3, use_se=True, dropout_rate=0.2, **{"in_channels": 9, **config})  # pre-A checkpoints lack it
     model.load_state_dict(state["model_state_dict"])
     return model.to(device).eval(), float(config.get("sdf_clip", 10.0))
 

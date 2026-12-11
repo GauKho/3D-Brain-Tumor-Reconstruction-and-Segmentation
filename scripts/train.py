@@ -12,6 +12,7 @@ in a patch that lacks the region, so TC/ET could flood the background (phase-1 v
 
 Configurations (--config, proposal "Thiết kế thí nghiệm"; any loss weight can be overridden on the CLI):
     B       mask head, region Dice + BCE                 (baseline)
+    A       B on the 3 MRI channels only (T1ce, T2, FLAIR; no wavelet maps)
     B-lite  B with depthwise 5^3 + pointwise, conv before upsample in decoders 1-2
     C       B + SDF head, plain L1 on the SDF
     D       C + near-boundary weights + eikonal          (mesh from the SDF)
@@ -63,6 +64,7 @@ REGIONS = ("wt", "tc", "et")
 THRESHOLDS = (0.5, 0.5, 0.5)
 # Initial values from the proposal (T = 10 voxels, lambda_sdf = 1, lambda_eik = 0.1); tune on fold 0.
 PRESETS = {
+    "A": {"in_channels": 3},
     "B": {},
     "B-lite": {"lite": True},
     "C": {"sdf_head": True, "lambda_sdf": 1.0},
@@ -70,7 +72,7 @@ PRESETS = {
     "Dp": {"sdf_head": True, "lambda_sdf": 1.0, "boundary_weight": 4.0, "lambda_eik": 0.1,
            "lambda_cons": 1.0, "lambda_boundary": 0.1},
 }
-LOSS_DEFAULTS = {"lite": False, "sdf_head": False, "lambda_sdf": 0.0, "boundary_weight": 0.0, "lambda_eik": 0.0,
+LOSS_DEFAULTS = {"in_channels": 9, "lite": False, "sdf_head": False, "lambda_sdf": 0.0, "boundary_weight": 0.0, "lambda_eik": 0.0,
                  "lambda_cons": 0.0, "lambda_boundary": 0.0}
 
 
@@ -138,6 +140,7 @@ def to_native(labels, meta):
 def predict_case(model, case_id, args, device):
     """Labels from the mask head; plus the predicted SDF [3, ...] (numpy, voxels) when the model has an SDF head."""
     image, mask, brain, meta = load_cached_case(case_id, args.cache_dir)
+    image = image[: model.in_channels]  # cache order: T1ce, T2, FLAIR, then wavelet maps (config A keeps the first 3)
     output = sliding_window_logits(model, image, args.patch_size, args.overlap, device, args.amp)
     labels = logits_to_brats_labels(output[:3].unsqueeze(0), *THRESHOLDS)[0].cpu().numpy().astype(np.uint8)
     labels[~np.asarray(brain)] = 0
@@ -223,8 +226,9 @@ def checkpoint_dict(model, optimizer, scheduler, scaler, epoch, history, args):
         "epoch": epoch, "history": history,
         "config": {**{f"{r}_threshold": t for r, t in zip(REGIONS, THRESHOLDS)},
                    "preprocessing": "brain_bbox_sliding_window", "patch_size": list(args.patch_size),
-                   "overlap": args.overlap, "input_channels": 9, "fold": args.fold, "train_config": args.config,
-                   "model": {"sdf_head": args.sdf_head, "sdf_clip": args.sdf_clip, "lite": args.lite},
+                   "overlap": args.overlap, "input_channels": args.in_channels, "fold": args.fold, "train_config": args.config,
+                   "model": {"sdf_head": args.sdf_head, "sdf_clip": args.sdf_clip, "lite": args.lite,
+                             "in_channels": args.in_channels},
                    "args": {k: v for k, v in vars(args).items() if k != "patch_size"}},
     }
 
@@ -315,7 +319,7 @@ def main(argv=None):
         BraTSPatchDataset([c["case_id"] for c in train_cases], args.cache_dir, args.patch_size, args.foreground_prob),
         batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=device.type == "cuda",
         persistent_workers=args.workers > 0, generator=torch.Generator().manual_seed(args.seed))
-    model = LATUPNet(in_channels=9, num_classes=3, use_se=True, dropout_rate=0.2,
+    model = LATUPNet(in_channels=args.in_channels, num_classes=3, use_se=True, dropout_rate=0.2,
                      sdf_head=args.sdf_head, sdf_clip=args.sdf_clip, lite=args.lite).to(device)
     criterion = WeightedRegionDiceLoss(et_weight_multiplier=args.et_weight).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -341,7 +345,7 @@ def main(argv=None):
             batch = {key: value.to(device, non_blocking=True) for key, value in batch.items()}
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, enabled=args.amp):  # keeps Dice sums in fp32
-                loss, terms = compute_loss(model(batch["image"]), batch, criterion, args, ramp)
+                loss, terms = compute_loss(model(batch["image"][:, : args.in_channels]), batch, criterion, args, ramp)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)

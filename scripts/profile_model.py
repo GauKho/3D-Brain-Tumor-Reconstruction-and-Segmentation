@@ -55,10 +55,12 @@ def main():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--lite", action="store_true", help="B-lite configuration")
+    parser.add_argument("--in-channels", type=int, default=9, help="3 for config A")
     parser.add_argument("--sdf-head", action="store_true", help="add the SDF head (C/D/D')")
     parser.add_argument("--out", help="optional JSON output path")
     args = parser.parse_args()
-    result = profile(LATUPNet(lite=args.lite, sdf_head=args.sdf_head), args.size, device=args.device, repeats=args.repeats)
+    result = profile(LATUPNet(in_channels=args.in_channels, lite=args.lite, sdf_head=args.sdf_head), args.size,
+                     in_channels=args.in_channels, device=args.device, repeats=args.repeats)
     print(json.dumps(result, indent=2))
     if args.out:
         Path(args.out).write_text(json.dumps(result, indent=2))

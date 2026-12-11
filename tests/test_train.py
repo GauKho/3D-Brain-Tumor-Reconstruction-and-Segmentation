@@ -138,6 +138,22 @@ class TrainSmokeTest(unittest.TestCase):
             self.assertEqual(summary["n_cases"], 1)
             self.assertIn("hd95_et", summary["metrics"])
 
+    def test_config_a_trains_and_evaluates_on_three_channels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            for i in range(3):
+                write_case(data, f"Case_{i:03d}", i)
+            folds = Path(tmp) / "folds.json"
+            folds.write_text(json.dumps({"folds": [["Case_000", "Case_001"], ["Case_002"]]}))
+            out = Path(tmp) / "out"
+            main(["--data-root", str(data), "--folds-file", str(folds), "--fold", "1", "--cache-dir",
+                  str(Path(tmp) / "cache"), "--out-dir", str(out), "--workers", "0", "--val-every", "0",
+                  "--epochs", "1", "--config", "A"])
+            state = torch.load(out / "last.pt", weights_only=False)
+            self.assertEqual(state["config"]["model"]["in_channels"], 3)
+            self.assertEqual(state["model_state_dict"]["pc_block.shared_conv.weight"].shape[1], 3)
+            self.assertEqual(json.loads((out / "summary.json").read_text())["config"], "A")
+
     def test_dprime_config_logs_sdf_terms_and_meshes(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "data"

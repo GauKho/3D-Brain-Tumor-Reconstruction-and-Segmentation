@@ -16,6 +16,7 @@ class LATUPNet(nn.Module):
     def __init__(self, in_channels=9, num_classes=3, use_se=True, dropout_rate=0.2,
                  sdf_head=False, sdf_clip=10.0, lite=False):
         super().__init__()
+        self.in_channels = in_channels
         self.pc_block = ParallelConvolutionBlock(in_channels, 32, lite=lite)
         self.enc2 = EncoderBlock(96, 64, use_se, dropout_rate)
         self.enc3 = EncoderBlock(64, 128, use_se, dropout_rate)
