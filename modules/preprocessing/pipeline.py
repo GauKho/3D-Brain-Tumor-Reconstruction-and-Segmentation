@@ -81,14 +81,18 @@ def brain_bbox(brain_mask, min_size):
     return box
 
 
-def preprocess_case_bbox(case, require_mask=True, config=None):
+def preprocess_case_bbox(case, require_mask=True, config=None, transform=None):
     """Nine channels over the brain bounding box (no centre crop), for patch training and sliding-window inference.
 
     meta maps the box back to native space: paste into `padded_shape`, cut to `resampled_shape`,
     then resample to `original_shape`.
+    transform (e.g. sparse-slice simulation) is applied to each resampled image, never to the labels,
+    before anything else sees the images.
     """
     config = config or PreprocessingConfig()
     arrays, segmentation, reference, spacing = _load_resampled(case, require_mask, config)
+    if transform is not None:
+        arrays = {name: transform(array) for name, array in arrays.items()}
     resampled_shape = next(iter(arrays.values())).shape
     pad = [(0, max(0, p - s)) for p, s in zip(config.patch_size, resampled_shape)]
     arrays = {name: np.pad(array, pad) for name, array in arrays.items()}
