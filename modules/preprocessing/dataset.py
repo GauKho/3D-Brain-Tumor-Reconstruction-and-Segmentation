@@ -11,6 +11,7 @@ from torch.utils.data import Dataset
 
 from .config import PreprocessingConfig
 from .pipeline import preprocess_case, preprocess_case_bbox
+from .sparse import kept_slices, model_input, sparse_slices
 
 
 class BraTSWaveletDataset(Dataset):
@@ -106,12 +107,13 @@ def sample_patch_start(mask, patch_size, rng, foreground_prob):
 class BraTSPatchDataset(Dataset):
     """Random 128^3 patches from cached brain-bbox volumes (nnU-Net style foreground oversampling)."""
 
-    def __init__(self, case_ids, cache_dir, patch_size=(128, 128, 128), foreground_prob=1 / 3, augment=True):
+    def __init__(self, case_ids, cache_dir, patch_size=(128, 128, 128), foreground_prob=1 / 3, augment=True, sparse_k=None):
         self.case_ids = list(case_ids)
         self.cache_dir = cache_dir
         self.patch_size = tuple(patch_size)
         self.foreground_prob = foreground_prob
         self.augment = augment
+        self.sparse_k = sparse_k  # K0: sparsify T1ce/T2/FLAIR with a random k from this list, add slice mask
 
     def __len__(self):
         return len(self.case_ids)
@@ -122,7 +124,18 @@ class BraTSPatchDataset(Dataset):
         rng = np.random.default_rng(int(torch.randint(0, 2**31 - 1, (1,))))
         start = sample_patch_start(mask, self.patch_size, rng, self.foreground_prob)
         region = tuple(slice(int(s), int(s) + p) for s, p in zip(start, self.patch_size))
-        image = np.asarray(image[(slice(None), *region)], dtype=np.float32)
+        if self.sparse_k:
+            # sparsify the full z extent (not the patch) so patch edges see the same interpolation as inference
+            # shortcut: the cache was normalised on full volumes, inference normalises after dropping slices;
+            # renormalise on acquired slices here if K0 turns out to depend on it
+            k = int(rng.choice(self.sparse_k))
+            offset, thick = int(rng.integers(k)), bool(rng.random() < 0.5)
+            column = np.asarray(image[:3, region[0], region[1]], dtype=np.float32)
+            column = sparse_slices(column, k, offset, thick=thick)
+            acquired = np.isin(np.arange(column.shape[-1]), kept_slices(column.shape[-1], k, offset))
+            image = model_input(column[..., region[2]], 4, acquired[region[2]])
+        else:
+            image = np.asarray(image[(slice(None), *region)], dtype=np.float32)
         mask = np.asarray(mask[region], dtype=np.int64)
         sdf = np.asarray(load_cached_sdf(self.case_ids[index], self.cache_dir)[(slice(None), *region)], dtype=np.float32)
         if self.augment:

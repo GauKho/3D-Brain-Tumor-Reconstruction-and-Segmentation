@@ -13,6 +13,7 @@ in a patch that lacks the region, so TC/ET could flood the background (phase-1 v
 Configurations (--config, proposal "Thiết kế thí nghiệm"; any loss weight can be overridden on the CLI):
     B       mask head, region Dice + BCE                 (baseline)
     A       B on the 3 MRI channels only (T1ce, T2, FLAIR; no wavelet maps)
+    K0      A + slice-mask channel, trained on axial slices kept every k (k random from 1, 2, 3, 5, 8; thin/thick)
     B-lite  B with depthwise 5^3 + pointwise, conv before upsample in decoders 1-2
     C       B + SDF head, plain L1 on the SDF
     D       C + near-boundary weights + eikonal          (mesh from the SDF)
@@ -59,12 +60,14 @@ from modules.model import (  # noqa: E402
 )
 from modules.preprocessing import PreprocessingConfig, discover_brats_cases  # noqa: E402
 from modules.preprocessing.dataset import BraTSPatchDataset, cache_case, load_cached_case  # noqa: E402
+from modules.preprocessing.sparse import SPARSE_K, model_input  # noqa: E402
 
 REGIONS = ("wt", "tc", "et")
 THRESHOLDS = (0.5, 0.5, 0.5)
 # Initial values from the proposal (T = 10 voxels, lambda_sdf = 1, lambda_eik = 0.1); tune on fold 0.
 PRESETS = {
     "A": {"in_channels": 3},
+    "K0": {"in_channels": 4},  # A + slice-mask channel, trained on random sparse slices (phase 2)
     "B": {},
     "B-lite": {"lite": True},
     "C": {"sdf_head": True, "lambda_sdf": 1.0},
@@ -140,7 +143,7 @@ def to_native(labels, meta):
 def predict_case(model, case_id, args, device):
     """Labels from the mask head; plus the predicted SDF [3, ...] (numpy, voxels) when the model has an SDF head."""
     image, mask, brain, meta = load_cached_case(case_id, args.cache_dir)
-    image = image[: model.in_channels]  # cache order: T1ce, T2, FLAIR, then wavelet maps (config A keeps the first 3)
+    image = model_input(image, model.in_channels)  # cache order: T1ce, T2, FLAIR, wavelet maps; full volume for K0
     output = sliding_window_logits(model, image, args.patch_size, args.overlap, device, args.amp)
     labels = logits_to_brats_labels(output[:3].unsqueeze(0), *THRESHOLDS)[0].cpu().numpy().astype(np.uint8)
     labels[~np.asarray(brain)] = 0
@@ -316,7 +319,8 @@ def main(argv=None):
     build_cache(train_cases + val_cases, args.cache_dir, args.workers)
 
     loader = DataLoader(
-        BraTSPatchDataset([c["case_id"] for c in train_cases], args.cache_dir, args.patch_size, args.foreground_prob),
+        BraTSPatchDataset([c["case_id"] for c in train_cases], args.cache_dir, args.patch_size, args.foreground_prob,
+                          sparse_k=SPARSE_K if args.in_channels == 4 else None),
         batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=device.type == "cuda",
         persistent_workers=args.workers > 0, generator=torch.Generator().manual_seed(args.seed))
     model = LATUPNet(in_channels=args.in_channels, num_classes=3, use_se=True, dropout_rate=0.2,

@@ -33,7 +33,7 @@ from modules.evaluation_metrics.mesh import mesh_from_volume  # noqa: E402
 from modules.evaluation_metrics.metrics import region_masks_from_labels  # noqa: E402
 from modules.preprocessing import PreprocessingConfig  # noqa: E402
 from modules.preprocessing.pipeline import preprocess_case_bbox  # noqa: E402
-from modules.preprocessing.sparse import distance_to_kept, kept_slices, sparse_slices  # noqa: E402
+from modules.preprocessing.sparse import distance_to_kept, kept_slices, model_input, sparse_slices  # noqa: E402
 from scripts.eval_mesh import load_checkpoint, mesh_row  # noqa: E402
 from scripts.train import THRESHOLDS, sliding_window_logits, split_cases, to_native  # noqa: E402
 
@@ -162,9 +162,12 @@ def main(argv=None):
         if int(meta["resampled_shape"][2]) != gt["seg"].shape[2]:
             raise ValueError(f"{case['case_id']}: distance bins assume 1 mm axial spacing (true for BraTS)")
         image, brain = np.asarray(image, dtype=np.float32), np.asarray(brain)
+        z_low, z_high = meta["bbox"][2]
+        acquired = np.isin(np.arange(z_low, z_high), kept)  # slice mask for 4-channel (K0) models, in box space
         for name, model in models.items():
             with torch.no_grad():
-                logits = sliding_window_logits(model, image[: model.in_channels], patch_size, args.overlap, device, amp)
+                logits = sliding_window_logits(model, model_input(image, model.in_channels, acquired), patch_size,
+                                               args.overlap, device, amp)
             labels = logits_to_brats_labels(logits[:3].unsqueeze(0), *THRESHOLDS)[0].cpu().numpy().astype(np.uint8)
             labels[~brain] = 0
             native = to_native(labels, meta).astype(np.int64)

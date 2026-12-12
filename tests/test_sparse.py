@@ -9,7 +9,7 @@ import torch
 
 from modules.preprocessing.discovery import discover_brats_cases
 from modules.preprocessing.pipeline import preprocess_case_bbox
-from modules.preprocessing.sparse import distance_to_kept, kept_slices, sparse_slices
+from modules.preprocessing.sparse import distance_to_kept, kept_slices, model_input, sparse_slices
 from tests.test_train import write_case
 
 
@@ -36,6 +36,19 @@ class SparseSliceTests(unittest.TestCase):
     def test_thick_slice_is_the_slab_mean(self):
         out = sparse_slices(self.volume, 3, 1, thick=True)  # slab of z = 4 is 3..5
         np.testing.assert_allclose(out[:, :, 4], self.volume[:, :, 3:6].mean(axis=2), rtol=1e-6)
+
+    def test_model_input_adds_slice_mask_for_four_channel_models(self):
+        image = np.zeros((9, 2, 2, 6), dtype=np.float32)
+        self.assertEqual(model_input(image, 3).shape[0], 3)
+        out = model_input(image, 4, [True, False, False, True, False, False])
+        self.assertEqual(out.shape, (4, 2, 2, 6))
+        np.testing.assert_array_equal(out[3, 1, 1], [1, 0, 0, 1, 0, 0])
+        np.testing.assert_array_equal(model_input(image, 4)[3], 1)
+
+    def test_channel_first_volumes_sparsify_along_z(self):
+        stacked = np.stack([self.volume, 2 * self.volume])
+        out = sparse_slices(stacked, 3, 1, thick=True)
+        np.testing.assert_allclose(out[1], 2 * sparse_slices(self.volume, 3, 1, thick=True), rtol=1e-5)
 
     def test_distance_to_kept(self):
         np.testing.assert_array_equal(distance_to_kept(8, [1, 5]), [1, 0, 1, 2, 1, 0, 1, 2])
@@ -72,14 +85,17 @@ class SparseBenchmarkSmokeTest(unittest.TestCase):
                 write_case(data, f"Case_{i:03d}", i)
             folds = Path(tmp) / "folds.json"
             folds.write_text(json.dumps({"folds": [["Case_000", "Case_001"], ["Case_002"]]}))
-            config = {"in_channels": 3, "sdf_head": False, "sdf_clip": 10.0, "lite": False}
-            checkpoint = Path(tmp) / "last.pt"
-            torch.save({"model_state_dict": LATUPNet(**config).state_dict(), "config": {"model": config}}, checkpoint)
+            checkpoints = []
+            for name, channels in (("A", 3), ("K0", 4)):
+                config = {"in_channels": channels, "sdf_head": False, "sdf_clip": 10.0, "lite": False}
+                checkpoint = Path(tmp) / f"{name}.pt"
+                torch.save({"model_state_dict": LATUPNet(**config).state_dict(), "config": {"model": config}}, checkpoint)
+                checkpoints += ["--checkpoint", f"{name}={checkpoint}"]
             out = Path(tmp) / "sparse"
             main(["--data-root", str(data), "--folds-file", str(folds), "--fold", "1", "--out-dir", str(out),
-                  "--checkpoint", f"A={checkpoint}", "--k", "1", "3", "--workers", "0"])
+                  *checkpoints, "--k", "1", "3", "--workers", "0"])
             result = json.loads((out / "summary.json").read_text())
-            self.assertEqual(set(result["summary"]), {"A/k1/thin", "A/k3/thin", "A/k3/thick"})
+            self.assertEqual(set(result["summary"]), {f"{m}/k{k}" for m in ("A", "K0") for k in ("1/thin", "3/thin", "3/thick")})
             self.assertIn("dice_wt_d0", result["summary"]["A/k3/thin"])
 
 
