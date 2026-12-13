@@ -14,6 +14,8 @@ Configurations (--config, proposal "Thiết kế thí nghiệm"; any loss weight
     B       mask head, region Dice + BCE                 (baseline)
     A       B on the 3 MRI channels only (T1ce, T2, FLAIR; no wavelet maps)
     K0      A + slice-mask channel, trained on axial slices kept every k (k random from 1, 2, 3, 5, 8; thin/thick)
+    K0b     K0 with k = 1 (full volume) drawn 1/3 of the time instead of 1/5
+    K1      K0b + slice delta loss (error on the label change between adjacent axial slices)
     B-lite  B with depthwise 5^3 + pointwise, conv before upsample in decoders 1-2
     C       B + SDF head, plain L1 on the SDF
     D       C + near-boundary weights + eikonal          (mesh from the SDF)
@@ -57,6 +59,7 @@ from modules.model import (  # noqa: E402
     eikonal_loss,
     sdf_l1_loss,
     sdf_mask_consistency_loss,
+    slice_delta_loss,
 )
 from modules.preprocessing import PreprocessingConfig, discover_brats_cases  # noqa: E402
 from modules.preprocessing.dataset import BraTSPatchDataset, cache_case, load_cached_case  # noqa: E402
@@ -67,7 +70,9 @@ THRESHOLDS = (0.5, 0.5, 0.5)
 # Initial values from the proposal (T = 10 voxels, lambda_sdf = 1, lambda_eik = 0.1); tune on fold 0.
 PRESETS = {
     "A": {"in_channels": 3},
-    "K0": {"in_channels": 4},  # A + slice-mask channel, trained on random sparse slices (phase 2)
+    "K0": {"in_channels": 4, "sparse_k": SPARSE_K},  # A + slice-mask channel, trained on random sparse slices
+    "K0b": {"in_channels": 4, "sparse_k": (1,) + SPARSE_K},  # k = 1 drawn 2/6 = 1/3 of the time instead of 1/5
+    "K1": {"in_channels": 4, "sparse_k": (1,) + SPARSE_K, "lambda_delta": 1.0},  # K0b + slice delta loss
     "B": {},
     "B-lite": {"lite": True},
     "C": {"sdf_head": True, "lambda_sdf": 1.0},
@@ -75,7 +80,7 @@ PRESETS = {
     "Dp": {"sdf_head": True, "lambda_sdf": 1.0, "boundary_weight": 4.0, "lambda_eik": 0.1,
            "lambda_cons": 1.0, "lambda_boundary": 0.1},
 }
-LOSS_DEFAULTS = {"in_channels": 9, "lite": False, "sdf_head": False, "lambda_sdf": 0.0, "boundary_weight": 0.0, "lambda_eik": 0.0,
+LOSS_DEFAULTS = {"in_channels": 9, "sparse_k": None, "lambda_delta": 0.0, "lite": False, "sdf_head": False, "lambda_sdf": 0.0, "boundary_weight": 0.0, "lambda_eik": 0.0,
                  "lambda_cons": 0.0, "lambda_boundary": 0.0}
 
 
@@ -249,6 +254,7 @@ def parse_args(argv=None):
     parser.add_argument("--lambda-eik", type=float, help="eikonal weight")
     parser.add_argument("--lambda-cons", type=float, help="SDF-mask consistency weight (D')")
     parser.add_argument("--lambda-boundary", type=float, help="boundary loss weight (D')")
+    parser.add_argument("--lambda-delta", type=float, help="weight of the axial slice delta loss (K1)")
     parser.add_argument("--sdf-clip", type=float, default=10.0, help="T: SDF clip in voxels")
     parser.add_argument("--kappa", type=float, default=3.0, help="Heaviside slope in the consistency loss")
     parser.add_argument("--aux-warmup", type=int, default=5, help="epochs to ramp auxiliary loss weights from 0")
@@ -297,6 +303,9 @@ def compute_loss(output, batch, criterion, args, ramp):
             terms["cons"] = args.lambda_cons * sdf_mask_consistency_loss(pred_sdf, logits.float(), args.kappa)
         if args.lambda_boundary:
             terms["boundary"] = args.lambda_boundary * boundary_loss(logits.float(), gt_sdf, args.sdf_clip)
+    if args.lambda_delta:
+        regions = brats_labels_to_regions(batch["mask"]).to(logits.device)
+        terms["delta"] = args.lambda_delta * slice_delta_loss(logits, regions)
     total = dice + bce + ramp * sum(value for name, value in terms.items() if name not in ("dice", "bce"))
     return total, {name: float(value.detach()) for name, value in terms.items()}
 
@@ -320,7 +329,7 @@ def main(argv=None):
 
     loader = DataLoader(
         BraTSPatchDataset([c["case_id"] for c in train_cases], args.cache_dir, args.patch_size, args.foreground_prob,
-                          sparse_k=SPARSE_K if args.in_channels == 4 else None),
+                          sparse_k=args.sparse_k),
         batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=device.type == "cuda",
         persistent_workers=args.workers > 0, generator=torch.Generator().manual_seed(args.seed))
     model = LATUPNet(in_channels=args.in_channels, num_classes=3, use_se=True, dropout_rate=0.2,

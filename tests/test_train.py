@@ -13,7 +13,7 @@ import torch
 from modules.preprocessing import discover_brats_cases
 from modules.preprocessing.dataset import BraTSPatchDataset, cache_case, load_cached_case, sample_patch_start
 from modules.preprocessing.pipeline import brain_bbox, preprocess_case_bbox
-from modules.model import WeightedRegionDiceLoss
+from modules.model import WeightedRegionDiceLoss, slice_delta_loss
 from scripts.train import compute_loss, main, sliding_window_logits, to_native, window_starts
 
 SHAPE = (136, 144, 132)  # smaller than BraTS so the CPU test stays fast; each axis still >= the 128 patch
@@ -75,7 +75,7 @@ class LossTests(unittest.TestCase):
         # Dice alone scores this patch identically whether TC/ET are off or everywhere (phase-1 v1 flooding).
         mask = torch.zeros(1, 32, 32, 32, dtype=torch.long)
         mask[0, 8:16, 8:16, 8:16] = 2  # WT only
-        args = SimpleNamespace(sdf_head=False, lambda_boundary=0.0)
+        args = SimpleNamespace(sdf_head=False, lambda_boundary=0.0, lambda_delta=0.0)
         losses, grads = [], []
         for inner in (-6.0, 6.0):
             logits = torch.full((1, 3, 32, 32, 32), -6.0)
@@ -88,6 +88,36 @@ class LossTests(unittest.TestCase):
             grads.append(float(logits.grad[:, 1:].abs().max()))
         self.assertGreater(losses[1], losses[0] + 1.0)
         self.assertGreater(grads[1], 1e-8)
+
+
+class SliceDeltaLossTests(unittest.TestCase):
+    def setUp(self):
+        self.target = torch.zeros(1, 3, 8, 8, 10)
+        self.target[:, :, 2:6, 2:6, 3:7] = 1.0
+
+    def test_zero_when_prediction_matches_and_bounded_otherwise(self):
+        perfect = (self.target * 2 - 1) * 20.0
+        self.assertLess(float(slice_delta_loss(perfect, self.target)), 1e-6)
+        wrong = torch.full_like(self.target, -20.0)  # predicts nothing: misses every change
+        self.assertAlmostEqual(float(slice_delta_loss(wrong, self.target)), 1.0, places=4)
+
+    def test_penalises_a_missing_slice_more_than_a_matching_one(self):
+        good = (self.target * 2 - 1) * 5.0
+        gap = good.clone()
+        gap[..., 4] = -5.0  # tumour vanishes on one slice between acquired ones
+        self.assertGreater(float(slice_delta_loss(gap, self.target)), float(slice_delta_loss(good, self.target)) + 0.1)
+        gap.requires_grad_()
+        slice_delta_loss(gap, self.target).backward()
+        self.assertGreater(float(gap.grad[..., 4].abs().max()), 0.0)
+
+    def test_k0b_and_k1_draw_full_volumes_a_third_of_the_time(self):
+        from scripts.train import PRESETS
+        for config in ("K0b", "K1"):
+            ks = PRESETS[config]["sparse_k"]
+            self.assertAlmostEqual(ks.count(1) / len(ks), 1 / 3)
+            self.assertEqual(set(ks), set(PRESETS["K0"]["sparse_k"]))
+        self.assertEqual(PRESETS["K1"]["lambda_delta"], 1.0)
+        self.assertNotIn("lambda_delta", PRESETS["K0b"])
 
 
 class PipelineTests(unittest.TestCase):
@@ -139,7 +169,7 @@ class TrainSmokeTest(unittest.TestCase):
             self.assertIn("hd95_et", summary["metrics"])
 
     def test_configs_a_and_k0_train_and_evaluate_on_their_channels(self):
-        for config, channels in (("A", 3), ("K0", 4)):
+        for config, channels in (("A", 3), ("K0", 4), ("K1", 4)):
             with self.subTest(config), tempfile.TemporaryDirectory() as tmp:
                 data = Path(tmp) / "data"
                 for i in range(3):
@@ -154,6 +184,9 @@ class TrainSmokeTest(unittest.TestCase):
                 self.assertEqual(state["config"]["model"]["in_channels"], channels)
                 self.assertEqual(state["model_state_dict"]["pc_block.shared_conv.weight"].shape[1], channels)
                 self.assertEqual(json.loads((out / "summary.json").read_text())["config"], config)
+                with (out / "history.csv").open() as handle:
+                    row = next(csv.DictReader(handle))
+                self.assertEqual(bool(row.get("loss_delta")), config == "K1")
 
     def test_k0_patches_are_sparse_mri_plus_slice_mask(self):
         with tempfile.TemporaryDirectory() as tmp:

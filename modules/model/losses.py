@@ -66,3 +66,17 @@ def sdf_mask_consistency_loss(pred_sdf, mask_logits, kappa=3.0):
 def boundary_loss(mask_logits, gt_sdf, clip):
     """Kervadec et al. boundary loss: mean(p * phi_gt), phi negative inside; phi clipped and divided by clip."""
     return (torch.sigmoid(mask_logits) * gt_sdf.clamp(-clip, clip) / clip).mean()
+
+
+def slice_delta_loss(mask_logits, target_regions, eps=1e-5):
+    """Error on the label change between adjacent axial slices (z = last axis), after InterFrameNet's delta loss.
+
+    sum|dp - dt| / (sum|dp| + sum|dt|) per sample and region, dp/dt = z-differences of probability and target:
+    in [0, 1], 0 when the predicted change matches, and normalised like soft Dice so rare change voxels count.
+    """
+    prob = torch.sigmoid(mask_logits.float())
+    target = target_regions.float()
+    dp, dt = prob[..., 1:] - prob[..., :-1], target[..., 1:] - target[..., :-1]
+    dims = tuple(range(2, prob.dim()))
+    error = (dp - dt).abs().sum(dims)
+    return (error / (dp.abs().sum(dims) + dt.abs().sum(dims) + eps)).mean()

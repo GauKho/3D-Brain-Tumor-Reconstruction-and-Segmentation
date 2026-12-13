@@ -8,9 +8,11 @@ from .losses import (
     eikonal_loss,
     sdf_l1_loss,
     sdf_mask_consistency_loss,
+    slice_delta_loss,
 )
 
 __all__ = [
     "LATUPNet", "WeightedRegionDiceLoss", "brats_labels_to_regions",
     "sdf_l1_loss", "eikonal_loss", "sdf_mask_consistency_loss", "boundary_loss",
+    "slice_delta_loss",
 ]
