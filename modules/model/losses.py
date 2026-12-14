@@ -80,3 +80,20 @@ def slice_delta_loss(mask_logits, target_regions, eps=1e-5):
     dims = tuple(range(2, prob.dim()))
     error = (dp - dt).abs().sum(dims)
     return (error / (dp.abs().sum(dims) + dt.abs().sum(dims) + eps)).mean()
+
+
+def slice_distance_weight(slice_mask, alpha):
+    """Per-z loss weight 1 + alpha * d / d_max, d = distance to the nearest acquired axial slice in the patch.
+
+    slice_mask: the K* slice-mask input channel [B, X, Y, Z] (1 on acquired slices). Returns [B, 1, 1, 1, Z];
+    all ones for a full volume. shortcut: d is measured inside the patch, so slices near a patch edge whose nearest
+    acquired slice lies outside get at most k too much distance; pass the full-volume mask if that ever matters.
+    """
+    acquired = slice_mask[:, 0, 0, :] > 0.5
+    z = torch.arange(acquired.shape[-1], device=slice_mask.device, dtype=torch.float32)
+    rows = []
+    for row in acquired:
+        kept = z[row]
+        d = (z[:, None] - kept[None, :]).abs().min(dim=1).values if len(kept) else torch.zeros_like(z)
+        rows.append(d / d.max().clamp(min=1.0))
+    return (1 + alpha * torch.stack(rows))[:, None, None, None, :]

@@ -13,7 +13,7 @@ import torch
 from modules.preprocessing import discover_brats_cases
 from modules.preprocessing.dataset import BraTSPatchDataset, cache_case, load_cached_case, sample_patch_start
 from modules.preprocessing.pipeline import brain_bbox, preprocess_case_bbox
-from modules.model import WeightedRegionDiceLoss, slice_delta_loss
+from modules.model import WeightedRegionDiceLoss, slice_delta_loss, slice_distance_weight
 from scripts.train import compute_loss, main, sliding_window_logits, to_native, window_starts
 
 SHAPE = (136, 144, 132)  # smaller than BraTS so the CPU test stays fast; each axis still >= the 128 patch
@@ -75,7 +75,7 @@ class LossTests(unittest.TestCase):
         # Dice alone scores this patch identically whether TC/ET are off or everywhere (phase-1 v1 flooding).
         mask = torch.zeros(1, 32, 32, 32, dtype=torch.long)
         mask[0, 8:16, 8:16, 8:16] = 2  # WT only
-        args = SimpleNamespace(sdf_head=False, lambda_boundary=0.0, lambda_delta=0.0)
+        args = SimpleNamespace(sdf_head=False, lambda_boundary=0.0, lambda_delta=0.0, distance_weight=0.0)
         losses, grads = [], []
         for inner in (-6.0, 6.0):
             logits = torch.full((1, 3, 32, 32, 32), -6.0)
@@ -118,6 +118,32 @@ class SliceDeltaLossTests(unittest.TestCase):
             self.assertEqual(set(ks), set(PRESETS["K0"]["sparse_k"]))
         self.assertEqual(PRESETS["K1"]["lambda_delta"], 1.0)
         self.assertNotIn("lambda_delta", PRESETS["K0b"])
+
+
+class SliceDistanceWeightTests(unittest.TestCase):
+    def test_weight_grows_with_distance_to_acquired_slices(self):
+        mask = torch.zeros(2, 4, 4, 9)
+        mask[0, :, :, [0, 4, 8]] = 1.0  # k = 4: distances 0 1 2 1 0 1 2 1 0
+        mask[1] = 1.0                    # full volume
+        weight = slice_distance_weight(mask, 1.0)
+        self.assertEqual(tuple(weight.shape), (2, 1, 1, 1, 9))
+        np.testing.assert_allclose(weight[0].flatten().numpy(), [1, 1.5, 2, 1.5, 1, 1.5, 2, 1.5, 1])
+        np.testing.assert_allclose(weight[1].flatten().numpy(), 1.0)
+
+    def test_k2_bce_equals_plain_bce_on_full_volumes(self):
+        mask = torch.zeros(1, 16, 16, 16, dtype=torch.long)
+        mask[0, 4:10, 4:10, 4:10] = 4
+        logits = torch.randn(1, 3, 16, 16, 16)
+        batch = {"mask": mask, "image": torch.ones(1, 4, 16, 16, 16)}
+        base = SimpleNamespace(sdf_head=False, lambda_boundary=0.0, lambda_delta=0.0, distance_weight=0.0)
+        k2 = SimpleNamespace(**{**vars(base), "distance_weight": 1.0})
+        _, plain = compute_loss(logits, batch, WeightedRegionDiceLoss(), base, ramp=1.0)
+        _, weighted = compute_loss(logits, batch, WeightedRegionDiceLoss(), k2, ramp=1.0)
+        self.assertAlmostEqual(plain["bce"], weighted["bce"], places=5)
+        batch["image"][:, 3] = 0.0
+        batch["image"][:, 3, :, :, ::4] = 1.0  # sparse: errors away from acquired slices now count more
+        _, sparse = compute_loss(logits, batch, WeightedRegionDiceLoss(), k2, ramp=1.0)
+        self.assertNotAlmostEqual(plain["bce"], sparse["bce"], places=4)
 
 
 class PipelineTests(unittest.TestCase):
@@ -169,7 +195,7 @@ class TrainSmokeTest(unittest.TestCase):
             self.assertIn("hd95_et", summary["metrics"])
 
     def test_configs_a_and_k0_train_and_evaluate_on_their_channels(self):
-        for config, channels in (("A", 3), ("K0", 4), ("K1", 4)):
+        for config, channels in (("A", 3), ("K0", 4), ("K1", 4), ("K2", 4)):
             with self.subTest(config), tempfile.TemporaryDirectory() as tmp:
                 data = Path(tmp) / "data"
                 for i in range(3):
@@ -186,7 +212,7 @@ class TrainSmokeTest(unittest.TestCase):
                 self.assertEqual(json.loads((out / "summary.json").read_text())["config"], config)
                 with (out / "history.csv").open() as handle:
                     row = next(csv.DictReader(handle))
-                self.assertEqual(bool(row.get("loss_delta")), config == "K1")
+                self.assertEqual(bool(row.get("loss_delta")), config in ("K1", "K2"))
 
     def test_k0_patches_are_sparse_mri_plus_slice_mask(self):
         with tempfile.TemporaryDirectory() as tmp:
