@@ -118,6 +118,8 @@ class SliceDeltaLossTests(unittest.TestCase):
             self.assertEqual(set(ks), set(PRESETS["K0"]["sparse_k"]))
         self.assertEqual(PRESETS["K1"]["lambda_delta"], 1.0)
         self.assertNotIn("lambda_delta", PRESETS["K0b"])
+        # A-aug differs from K1 only by the slice-mask channel, so K1 - A-aug isolates it
+        self.assertEqual({**PRESETS["A-aug"], "in_channels": 4}, PRESETS["K1"])
 
 
 class SliceDistanceWeightTests(unittest.TestCase):
@@ -195,7 +197,7 @@ class TrainSmokeTest(unittest.TestCase):
             self.assertIn("hd95_et", summary["metrics"])
 
     def test_configs_a_and_k0_train_and_evaluate_on_their_channels(self):
-        for config, channels in (("A", 3), ("K0", 4), ("K1", 4), ("K2", 4)):
+        for config, channels in (("A", 3), ("K0", 4), ("K1", 4), ("K2", 4), ("A-aug", 3)):
             with self.subTest(config), tempfile.TemporaryDirectory() as tmp:
                 data = Path(tmp) / "data"
                 for i in range(3):
@@ -212,7 +214,7 @@ class TrainSmokeTest(unittest.TestCase):
                 self.assertEqual(json.loads((out / "summary.json").read_text())["config"], config)
                 with (out / "history.csv").open() as handle:
                     row = next(csv.DictReader(handle))
-                self.assertEqual(bool(row.get("loss_delta")), config in ("K1", "K2"))
+                self.assertEqual(bool(row.get("loss_delta")), config in ("K1", "K2", "A-aug"))
 
     def test_k0_patches_are_sparse_mri_plus_slice_mask(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -231,6 +233,19 @@ class TrainSmokeTest(unittest.TestCase):
             mid = image[:3, :, :, z + 2]
             expected = 0.6 * image[:3, :, :, z] + 0.4 * image[:3, :, :, z + 5]
             np.testing.assert_allclose(mid, expected, atol=1e-4)  # thin or thick: linear between acquired slices
+
+    def test_a_aug_patches_are_sparse_mri_without_slice_mask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_case(Path(tmp) / "data", "Case_000", 0)
+            case = discover_brats_cases(Path(tmp) / "data")[0]
+            cache_case(case, Path(tmp) / "cache")
+            torch.manual_seed(0)
+            sparse = BraTSPatchDataset(["Case_000"], Path(tmp) / "cache", augment=False, sparse_k=(5,))[0]["image"]
+            torch.manual_seed(0)
+            no_mask = BraTSPatchDataset(["Case_000"], Path(tmp) / "cache", augment=False, sparse_k=(5,),
+                                        in_channels=3)[0]["image"]
+            self.assertEqual(no_mask.shape[0], 3)
+            torch.testing.assert_close(no_mask, sparse[:3])  # same patch, k, offset and profile; only the mask is gone
 
     def test_dprime_config_logs_sdf_terms_and_meshes(self):
         with tempfile.TemporaryDirectory() as tmp:

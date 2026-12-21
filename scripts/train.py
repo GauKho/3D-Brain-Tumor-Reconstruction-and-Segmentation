@@ -17,6 +17,7 @@ Configurations (--config, proposal "Thiết kế thí nghiệm"; any loss weight
     K0b     K0 with k = 1 (full volume) drawn 1/3 of the time instead of 1/5
     K1      K0b + slice delta loss (error on the label change between adjacent axial slices)
     K2      K1 + BCE weighted 1 + d/d_max by distance d to the nearest acquired slice (1 to 2)
+    A-aug   K1 without the slice-mask channel (3 MRI channels): K1 - A-aug isolates the mask channel
     B-lite  B with depthwise 5^3 + pointwise, conv before upsample in decoders 1-2
     C       B + SDF head, plain L1 on the SDF
     D       C + near-boundary weights + eikonal          (mesh from the SDF)
@@ -76,6 +77,7 @@ PRESETS = {
     "K0b": {"in_channels": 4, "sparse_k": (1,) + SPARSE_K},  # k = 1 drawn 2/6 = 1/3 of the time instead of 1/5
     "K1": {"in_channels": 4, "sparse_k": (1,) + SPARSE_K, "lambda_delta": 1.0},  # K0b + slice delta loss
     "K2": {"in_channels": 4, "sparse_k": (1,) + SPARSE_K, "lambda_delta": 1.0, "distance_weight": 1.0},
+    "A-aug": {"in_channels": 3, "sparse_k": (1,) + SPARSE_K, "lambda_delta": 1.0},  # K1 without the slice-mask channel
     "B": {},
     "B-lite": {"lite": True},
     "C": {"sdf_head": True, "lambda_sdf": 1.0},
@@ -338,7 +340,7 @@ def main(argv=None):
 
     loader = DataLoader(
         BraTSPatchDataset([c["case_id"] for c in train_cases], args.cache_dir, args.patch_size, args.foreground_prob,
-                          sparse_k=args.sparse_k),
+                          sparse_k=args.sparse_k, in_channels=args.in_channels),
         batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=device.type == "cuda",
         persistent_workers=args.workers > 0, generator=torch.Generator().manual_seed(args.seed))
     model = LATUPNet(in_channels=args.in_channels, num_classes=3, use_se=True, dropout_rate=0.2,

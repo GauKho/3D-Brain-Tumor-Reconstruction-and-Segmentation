@@ -107,13 +107,15 @@ def sample_patch_start(mask, patch_size, rng, foreground_prob):
 class BraTSPatchDataset(Dataset):
     """Random 128^3 patches from cached brain-bbox volumes (nnU-Net style foreground oversampling)."""
 
-    def __init__(self, case_ids, cache_dir, patch_size=(128, 128, 128), foreground_prob=1 / 3, augment=True, sparse_k=None):
+    def __init__(self, case_ids, cache_dir, patch_size=(128, 128, 128), foreground_prob=1 / 3, augment=True, sparse_k=None,
+                 in_channels=4):
         self.case_ids = list(case_ids)
         self.cache_dir = cache_dir
         self.patch_size = tuple(patch_size)
         self.foreground_prob = foreground_prob
         self.augment = augment
-        self.sparse_k = sparse_k  # K0: sparsify T1ce/T2/FLAIR with a random k from this list, add slice mask
+        self.sparse_k = sparse_k  # K0: sparsify T1ce/T2/FLAIR with a random k from this list
+        self.in_channels = in_channels  # with sparse_k: 4 adds the slice mask (K0/K1), 3 does not (A-aug)
 
     def __len__(self):
         return len(self.case_ids)
@@ -133,7 +135,7 @@ class BraTSPatchDataset(Dataset):
             column = np.asarray(image[:3, region[0], region[1]], dtype=np.float32)
             column = sparse_slices(column, k, offset, thick=thick)
             acquired = np.isin(np.arange(column.shape[-1]), kept_slices(column.shape[-1], k, offset))
-            image = model_input(column[..., region[2]], 4, acquired[region[2]])
+            image = model_input(column[..., region[2]], self.in_channels, acquired[region[2]])
         else:
             image = np.asarray(image[(slice(None), *region)], dtype=np.float32)
         mask = np.asarray(mask[region], dtype=np.int64)
