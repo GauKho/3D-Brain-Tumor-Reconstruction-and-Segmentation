@@ -190,6 +190,11 @@ function applyPreview(preview) {
   els.sliceRange.max = preview.slice_max;
   els.sliceRange.value = preview.slice_index;
   els.sliceOutput.textContent = `${preview.slice_index} / ${preview.slice_max}`;
+  const recommended = state.models.find(model => model.id === preview.recommended_model_id && model.ready);
+  if (recommended && recommended.id !== state.selectedModelId) {
+    selectModel(recommended.id);
+    showToast(`Khoảng cách lát ${preview.spacing[2]} mm: đã chọn ${recommended.name}.`);
+  }
   refreshDiagnoseAvailability();
 }
 
@@ -207,10 +212,9 @@ async function updateSlice(index) {
 
 function startProgress(modelName) {
   const progressSteps = [
-    ["Đang chuẩn hóa volume", "Resample 1 mm, center crop/pad, clip P1–P99 và masked Min-Max"],
-    ["Đang tạo đặc trưng wavelet", "Symlet-8 level 2 tạo sáu energy map từ ba nguồn MRI"],
-    [`${modelName} đang phân tích`, "Tensor 9 kênh được suy luận thành ba vùng WT, TC và ET"],
-    ["Đang khôi phục mask", "Đảo crop/pad, resample nearest-neighbor về NIfTI gốc"],
+    ["Đang chuẩn hóa volume", "Resample 1 mm, cắt theo hộp bao não, clip P1–P99 và Min-Max trong não"],
+    [`${modelName} đang phân tích`, "Suy luận ba vùng WT, TC và ET trên các patch 128³"],
+    ["Đang khôi phục mask", "Đưa nhãn về lưới voxel của NIfTI gốc"],
     ["Đang kiểm tra kết quả", "Ép ET ⊆ TC ⊆ WT, khóa brain mask và tạo output 2D/3D"],
   ];
   let index = 0;

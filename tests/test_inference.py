@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -18,15 +19,20 @@ from PIL import Image
 from webapp.app import (
     DEFAULT_MODEL_ID,
     MODEL_SPECS,
+    THICK_SLICE_MODEL_ID,
     cases,
     cases_lock,
     diagnose,
     model_services,
+    preview_with_recommendation,
     register_case,
     status,
 )
 from webapp.inference import (
+    BBoxModelService,
+    CaseData,
     ModelService,
+    acquired_axial_slices,
     apply_crop_pad,
     build_result_slice,
     create_spatial_transform,
@@ -41,7 +47,8 @@ from webapp.inference import (
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_DIR = ROOT / "BraTS20_Validation_031_t1ce.nii"
 CHECKPOINT = ROOT / "outputs" / "best_latupnet_wavelet_region3_sigmoid_priority1.pth"
-REL_CHECKPOINT = ROOT / "REL" / "working" / "working" / "best_model_rl_rel_ppo.pth"
+A_CHECKPOINT = MODEL_SPECS["latupnet-a"]["checkpoint"]
+K1_CHECKPOINT = MODEL_SPECS["latupnet-k1"]["checkpoint"]
 TRAINING_NOTEBOOK = ROOT / "latupnet-wavelet-preprocessing-for-brats.ipynb"
 
 
@@ -140,30 +147,16 @@ class SpatialTransformTests(unittest.TestCase):
         self.assertEqual(set(np.unique(labels).tolist()), {0, 1, 2, 4})
 
 
-@unittest.skipUnless(
-    CHECKPOINT.exists() and REL_CHECKPOINT.exists(),
-    "Missing one or more Studio checkpoints",
-)
+@unittest.skipUnless(CHECKPOINT.exists(), "Missing the wavelet Studio checkpoint")
 class CheckpointContractTests(unittest.TestCase):
-    def test_both_checkpoints_load_exact_nine_channel_three_region_model(self):
-        checkpoints = (
-            ("latup-net-wavelet", "Latup-net-wavelet", CHECKPOINT),
-            ("rel-ppo", "Rel_ppo", REL_CHECKPOINT),
-        )
-        for model_id, model_name, checkpoint in checkpoints:
-            with self.subTest(model_id=model_id):
-                service = ModelService(checkpoint, model_id=model_id, model_name=model_name)
-                model = service.load()
+    def test_wavelet_checkpoint_loads_exact_nine_channel_three_region_model(self):
+        service = ModelService(CHECKPOINT, model_id="latup-net-wavelet", model_name="Latup-net-wavelet (cũ)")
+        model = service.load()
 
-                self.assertEqual(service.model_id, model_id)
-                self.assertEqual(service.model_name, model_name)
-                self.assertEqual(model.pc_block.shared_conv.in_channels, 9)
-                self.assertEqual(model.final_conv.out_channels, 3)
-                self.assertEqual(
-                    sum(parameter.numel() for parameter in model.parameters()),
-                    2_993_539,
-                )
-                self.assertEqual(service.region_thresholds, (0.5, 0.5, 0.5))
+        self.assertEqual(model.pc_block.shared_conv.in_channels, 9)
+        self.assertEqual(model.final_conv.out_channels, 3)
+        self.assertEqual(sum(parameter.numel() for parameter in model.parameters()), 2_993_539)
+        self.assertEqual(service.region_thresholds, (0.5, 0.5, 0.5))
 
     def test_fixed_checkpoint_exposes_training_contract(self):
         service = ModelService(CHECKPOINT)
@@ -173,11 +166,85 @@ class CheckpointContractTests(unittest.TestCase):
             "WT_TC_ET_regions",
         )
 
-    def test_rl_checkpoint_uses_verified_runtime_defaults_without_config(self):
-        service = ModelService(REL_CHECKPOINT)
-        service.load()
-        self.assertEqual(service.checkpoint_config, {})
-        self.assertEqual(service.region_thresholds, (0.5, 0.5, 0.5))
+
+@unittest.skipUnless(A_CHECKPOINT.exists() and K1_CHECKPOINT.exists(), "Missing the A/K1 Studio checkpoints")
+class BBoxCheckpointTests(unittest.TestCase):
+    def test_a_and_k1_load_with_their_training_config(self):
+        for checkpoint, config, channels in ((A_CHECKPOINT, "A", 3), (K1_CHECKPOINT, "K1", 4)):
+            with self.subTest(config=config):
+                service = BBoxModelService(checkpoint, model_id=config, model_name=config)
+                model = service.load()
+                self.assertEqual(model.in_channels, channels)
+                self.assertEqual(model.final_conv.out_channels, 3)
+                self.assertEqual(service.checkpoint_config["train_config"], config)
+                self.assertEqual(service.checkpoint_config["preprocessing"], "brain_bbox_sliding_window")
+                self.assertEqual(service.region_thresholds, (0.5, 0.5, 0.5))
+
+    def test_wavelet_checkpoint_is_refused(self):
+        if not CHECKPOINT.exists():
+            self.skipTest("Missing the wavelet Studio checkpoint")
+        with self.assertRaises(ValueError):
+            BBoxModelService(CHECKPOINT, model_id="x", model_name="x").load()
+
+
+def synthetic_case(directory, spacing):
+    """Ellipsoid 'brain' of noise, saved as T1ce/T2/FLAIR NIfTI with the given voxel spacing."""
+    rng = np.random.default_rng(0)
+    shape = (240, 240, round(155 / spacing[2]))
+    x, y, z = np.meshgrid(*(np.linspace(-1, 1, n) for n in shape), indexing="ij")
+    brain = (x**2 / 0.5 + y**2 / 0.6 + z**2 / 0.7) < 1
+    paths = {}
+    for modality in ("t1ce", "t2", "flair"):
+        volume = (brain * (100 + 20 * rng.standard_normal(shape))).astype(np.float32)
+        paths[modality] = Path(directory) / f"synthetic_{modality}.nii.gz"
+        nib.save(nib.Nifti1Image(volume, np.diag([*spacing, 1.0])), str(paths[modality]))
+    return load_case("synthetic", "synthetic", paths)
+
+
+class ThickSliceTests(unittest.TestCase):
+    def test_slice_mask_marks_every_slice_at_1_mm(self):
+        meta = {"original_shape": [240, 240, 155], "resampled_shape": [240, 240, 155],
+                "padded_shape": [240, 240, 155], "bbox": [[0, 240], [0, 240], [10, 140]]}
+        acquired = acquired_axial_slices(meta)
+        self.assertEqual(acquired.shape, (130,))
+        self.assertTrue(acquired.all())
+
+    def test_slice_mask_marks_acquired_slices_of_a_5_mm_scan(self):
+        meta = {"original_shape": [240, 240, 31], "resampled_shape": [240, 240, 155],
+                "padded_shape": [240, 240, 155], "bbox": [[0, 240], [0, 240], [0, 155]]}
+        acquired = acquired_axial_slices(meta)
+        kept = np.flatnonzero(acquired)
+        self.assertEqual(len(kept), 31)
+        self.assertEqual((kept[0], kept[-1]), (0, 154))
+        self.assertTrue(set(np.diff(kept).tolist()) <= {5, 6})
+
+    def test_thick_slice_upload_recommends_k1(self):
+        for z_spacing, expected in ((1.0, DEFAULT_MODEL_ID), (5.0, THICK_SLICE_MODEL_ID)):
+            with self.subTest(z_spacing=z_spacing):
+                image = nib.Nifti1Image(np.ones((8, 8, 4), dtype=np.float32), np.diag([1.0, 1.0, z_spacing, 1.0]))
+                volumes = {modality: np.asarray(image.dataobj) for modality in ("t1ce", "t2", "flair")}
+                case = CaseData("c", "c", {}, volumes, {modality: image for modality in volumes})
+                self.assertEqual(preview_with_recommendation(case)["recommended_model_id"], expected)
+
+
+@unittest.skipUnless(A_CHECKPOINT.exists() and K1_CHECKPOINT.exists(), "Missing the A/K1 Studio checkpoints")
+@unittest.skipUnless(torch.cuda.is_available() or os.environ.get("RUN_SLOW"),
+                     "~1 min per model on CPU; runs on GPU or with RUN_SLOW=1")
+class BBoxInferenceTests(unittest.TestCase):
+    def test_a_and_k1_return_native_space_labels_inside_the_brain(self):
+        for spacing, model_id, channels in (((1.0, 1.0, 1.0), "latupnet-a", 3), ((1.0, 1.0, 5.0), "latupnet-k1", 4)):
+            with self.subTest(model_id=model_id), tempfile.TemporaryDirectory() as directory:
+                case = synthetic_case(directory, spacing)
+                result = model_services[model_id].diagnose(case)
+
+                self.assertEqual(result["model_id"], model_id)
+                self.assertEqual(result["model_input_channels"], channels)
+                self.assertEqual(case.prediction.shape, case.shape)
+                self.assertTrue(set(np.unique(case.prediction).tolist()) <= {0, 1, 2, 4})
+                self.assertFalse(case.prediction[~case.brain_mask].any())
+                saved = nib.load(str(case.prediction_path))
+                np.testing.assert_allclose(saved.affine, case.images["t1ce"].affine)
+                np.testing.assert_array_equal(np.asarray(saved.dataobj), case.prediction)
 
 
 class ModelRegistryTests(unittest.TestCase):
@@ -185,24 +252,23 @@ class ModelRegistryTests(unittest.TestCase):
         with cases_lock:
             cases.pop("model-routing", None)
 
-    def test_status_lists_both_selectable_models(self):
+    def test_status_lists_a_k1_and_legacy_model_with_a_as_default(self):
         payload = status()
         models = {model["id"]: model for model in payload["models"]}
 
-        self.assertEqual(DEFAULT_MODEL_ID, "latup-net-wavelet")
-        self.assertEqual(list(MODEL_SPECS), ["latup-net-wavelet", "rel-ppo"])
-        self.assertEqual(models["latup-net-wavelet"]["name"], "Latup-net-wavelet")
-        self.assertEqual(models["rel-ppo"]["name"], "Rel_ppo")
-        self.assertTrue(models["latup-net-wavelet"]["ready"])
-        self.assertTrue(models["rel-ppo"]["ready"])
+        self.assertEqual(DEFAULT_MODEL_ID, "latupnet-a")
+        self.assertEqual(payload["default_model_id"], "latupnet-a")
+        self.assertEqual(list(MODEL_SPECS), ["latupnet-a", "latupnet-k1", "latup-net-wavelet"])
+        for model_id in MODEL_SPECS:
+            self.assertEqual(models[model_id]["ready"], MODEL_SPECS[model_id]["checkpoint"].exists())
 
     def test_diagnose_routes_case_to_requested_model(self):
         case = SimpleNamespace(case_id="model-routing")
         register_case(case)
-        expected = {"model_id": "rel-ppo", "model_name": "Rel_ppo"}
+        expected = {"model_id": "latupnet-k1", "model_name": "LATUPNet K1 (lát dày)"}
 
-        with patch.object(model_services["rel-ppo"], "diagnose", return_value=expected) as mocked:
-            result = diagnose(case.case_id, model_id="rel-ppo")
+        with patch.object(model_services["latupnet-k1"], "diagnose", return_value=expected) as mocked:
+            result = diagnose(case.case_id, model_id="latupnet-k1")
 
         self.assertEqual(result, expected)
         mocked.assert_called_once_with(case)

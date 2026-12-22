@@ -190,41 +190,167 @@ class ModelService:
                 order=0,
             ).astype(np.uint8, copy=False)
 
-            brain_mask_native = build_brain_mask(case.volumes)
-            prediction_native[~brain_mask_native] = 0
-
             case.transform = prepared.transform
             case.brain_mask_model_space = prepared.brain_mask
-            case.brain_mask = brain_mask_native
-            case.prediction_model_space = prediction_model
-            case.prediction = prediction_native
-            case.mesh_result = None
-            case.model_id = self.model_id
-            case.model_name = self.model_name
-            case.prediction_path = (
-                case.paths["t1ce"].parent
-                / f"prediction_{self.model_id}.nii.gz"
-            )
-
-            reference = case.images["t1ce"]
-            output_header = reference.header.copy()
-            output_header.set_data_dtype(np.uint8)
-            nib.save(
-                nib.Nifti1Image(prediction_native, reference.affine, output_header),
-                str(case.prediction_path),
-            )
-
-            probabilities_np = probabilities.squeeze(0).cpu().numpy()
-            elapsed = time.perf_counter() - started
-            result = build_result(
+            return store_prediction(
                 case,
-                probabilities_np,
-                elapsed,
-                model_id=self.model_id,
-                model_name=self.model_name,
+                prediction_native,
+                prediction_model,
+                probabilities.squeeze(0).cpu().numpy(),
+                started,
+                self.model_id,
+                self.model_name,
+                MODEL_INPUT_CHANNELS,
             )
-            case.inference_result = result
-            return result
+
+
+class BBoxModelService:
+    """Models A and K1 from scripts/train.py, run exactly as in the paper's evaluation.
+
+    Preprocessing over the brain bounding box (no centre crop), sliding-window inference with the checkpoint's
+    patch size and overlap, labels pasted back into the native grid. A 4-channel model (K1) also gets the
+    slice-mask channel, built from the T1ce z spacing.
+    """
+
+    def __init__(self, checkpoint_path: Path, model_id: str, model_name: str):
+        self.checkpoint_path = checkpoint_path
+        self.model_id = model_id
+        self.model_name = model_name
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.model = None
+        self.checkpoint_config = {}
+        self.region_thresholds = (0.5, 0.5, 0.5)
+        self._lock = threading.RLock()
+
+    @property
+    def loaded(self):
+        return self.model is not None
+
+    def load(self):
+        from modules.model import LATUPNet as TrainedLATUPNet
+
+        with self._lock:
+            if self.model is not None:
+                return self.model
+            if not self.checkpoint_path.exists():
+                raise FileNotFoundError(f"Khong tim thay checkpoint: {self.checkpoint_path}")
+            checkpoint = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
+            config = checkpoint.get("config") if isinstance(checkpoint, dict) else None
+            model_config = (config or {}).get("model") or {}
+            if (
+                (config or {}).get("preprocessing") != "brain_bbox_sliding_window"
+                or model_config.get("in_channels") not in (3, 4)
+                or model_config.get("sdf_head")
+            ):
+                raise ValueError(
+                    "Checkpoint khong phai mo hinh A/K1 (brain box, 3 hoac 4 kenh, khong co SDF head)."
+                )
+            model = TrainedLATUPNet(num_classes=MODEL_OUTPUT_REGIONS, use_se=True, dropout_rate=0.2, **model_config)
+            state = {key.removeprefix("module."): value for key, value in checkpoint["model_state_dict"].items()}
+            model.load_state_dict(state, strict=True)
+            model.to(self.device).eval()
+            self.checkpoint_config = config
+            self.region_thresholds = tuple(float(config.get(f"{r}_threshold", 0.5)) for r in ("wt", "tc", "et"))
+            self.model = model
+            return model
+
+    def diagnose(self, case: CaseData):
+        from modules.preprocessing.pipeline import preprocess_case_bbox
+        from modules.preprocessing.sparse import model_input
+        from scripts.train import sliding_window_logits, to_native
+
+        with self._lock:
+            started = time.perf_counter()
+            model = self.load()
+            # shortcut: re-reads the NIfTI files and also builds the unused wavelet maps, to stay byte-identical
+            # to the training cache; split _model_channels if CPU latency matters.
+            image, _, brain, meta = preprocess_case_bbox(
+                {"case_id": case.case_id, **case.paths}, require_mask=False
+            )
+            acquired = acquired_axial_slices(meta) if model.in_channels == 4 else None
+            image = model_input(image, model.in_channels, acquired)
+            logits = sliding_window_logits(
+                model,
+                image,
+                tuple(self.checkpoint_config.get("patch_size", TARGET_SHAPE)),
+                float(self.checkpoint_config.get("overlap", 0.5)),
+                self.device,
+                amp=self.device.type == "cuda",
+            )
+            probabilities = torch.sigmoid(logits)
+            prediction_model = (
+                region_probabilities_to_brats_labels(probabilities.unsqueeze(0), self.region_thresholds)[0]
+                .cpu()
+                .numpy()
+                .astype(np.uint8)
+            )
+            prediction_model[~np.asarray(brain)] = 0
+            prediction_native = to_native(prediction_model, meta)
+            case.transform = None
+            case.brain_mask_model_space = np.asarray(brain)
+            return store_prediction(
+                case,
+                prediction_native,
+                prediction_model,
+                probabilities.cpu().numpy(),
+                started,
+                self.model_id,
+                self.model_name,
+                model.in_channels,
+            )
+
+
+def acquired_axial_slices(meta):
+    """K1's slice mask over the brain box: True on the 1 mm z positions that hold an acquired slice.
+
+    Resampling to 1 mm (scipy zoom, corners aligned) puts input slice i of n at round(i * (m - 1) / (n - 1))
+    of m output slices; at 1 mm or finer every position counts as acquired.
+    shortcut: assumes thick slices along the last array axis (axial in BraTS orientation), as in training.
+    """
+    n, m = meta["original_shape"][2], meta["resampled_shape"][2]
+    acquired = np.zeros(meta["padded_shape"][2], dtype=bool)
+    if m <= n or n < 2:
+        acquired[:m] = True
+    else:
+        acquired[np.round(np.arange(n) * (m - 1) / (n - 1)).astype(int)] = True
+    low, high = meta["bbox"][2]
+    return acquired[low:high]
+
+
+def store_prediction(
+    case, prediction_native, prediction_model, probabilities, started, model_id, model_name, input_channels
+):
+    """Mask outside the brain, save the native-space NIfTI and build the API result for one inference."""
+    brain_mask_native = build_brain_mask(case.volumes)
+    prediction_native = prediction_native.astype(np.uint8, copy=False)
+    prediction_native[~brain_mask_native] = 0
+
+    case.brain_mask = brain_mask_native
+    case.prediction_model_space = prediction_model
+    case.prediction = prediction_native
+    case.mesh_result = None
+    case.model_id = model_id
+    case.model_name = model_name
+    case.prediction_path = case.paths["t1ce"].parent / f"prediction_{model_id}.nii.gz"
+
+    reference = case.images["t1ce"]
+    output_header = reference.header.copy()
+    output_header.set_data_dtype(np.uint8)
+    nib.save(
+        nib.Nifti1Image(prediction_native, reference.affine, output_header),
+        str(case.prediction_path),
+    )
+
+    result = build_result(
+        case,
+        probabilities,
+        time.perf_counter() - started,
+        model_id=model_id,
+        model_name=model_name,
+        input_channels=input_channels,
+    )
+    case.inference_result = result
+    return result
 
 
 def validate_checkpoint_contract(config):
@@ -526,7 +652,7 @@ def build_preview(case: CaseData, index=None):
     }
 
 
-def build_result(case, probabilities, elapsed, model_id=None, model_name=None):
+def build_result(case, probabilities, elapsed, model_id=None, model_name=None, input_channels=MODEL_INPUT_CHANNELS):
     prediction = case.prediction
     voxel_volume_ml = float(np.prod(case.spacing)) / 1000.0
     class_stats = []
@@ -567,7 +693,7 @@ def build_result(case, probabilities, elapsed, model_id=None, model_name=None):
         "inference_seconds": round(elapsed, 2),
         "mean_confidence": round(mean_confidence * 100, 1),
         "confidence_basis": "mean WT sigmoid probability over predicted tumor voxels",
-        "model_input_channels": MODEL_INPUT_CHANNELS,
+        "model_input_channels": input_channels,
         "output_regions": ["WT", "TC", "ET"],
         "tumor_volume_ml": round(tumor_voxels * voxel_volume_ml, 3),
         "tumor_voxels": tumor_voxels,

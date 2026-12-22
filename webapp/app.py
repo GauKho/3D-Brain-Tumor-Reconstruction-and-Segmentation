@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from webapp.inference import (
+    BBoxModelService,
     ModelService,
     build_meshes,
     build_preview,
@@ -23,30 +24,37 @@ RUNTIME_DIR = ROOT / "runtime" / "cases"
 MODEL_SPECS = OrderedDict(
     [
         (
-            "latup-net-wavelet",
+            "latupnet-a",
             {
-                "name": "Latup-net-wavelet",
-                "description": "LATUPNet 9 kênh với wavelet và trọng số loss cố định.",
-                "checkpoint": ROOT
-                / "outputs"
-                / "best_latupnet_wavelet_region3_sigmoid_priority1.pth",
+                "name": "LATUPNet A",
+                "description": "T1ce, T2, FLAIR; tốt nhất cho khối MRI đầy đủ 1 mm (Dice 0.90 / 0.85 / 0.75, 5 fold).",
+                "checkpoint": ROOT / "outputs" / "latupnet_A_fold4_epoch100.pt",
+                "service": BBoxModelService,
             },
         ),
         (
-            "rel-ppo",
+            "latupnet-k1",
             {
-                "name": "Rel_ppo",
-                "description": "LATUPNet 9 kênh được huấn luyện cùng bộ điều khiển PPO.",
-                "checkpoint": ROOT
-                / "REL"
-                / "working"
-                / "working"
-                / "best_model_rl_rel_ppo.pth",
+                "name": "LATUPNet K1 (lát dày)",
+                "description": "Huấn luyện với lát thưa; dùng cho ảnh có khoảng cách lát axial từ khoảng 3 mm.",
+                "checkpoint": ROOT / "outputs" / "latupnet_K1_fold4_epoch100.pt",
+                "service": BBoxModelService,
+            },
+        ),
+        (
+            "latup-net-wavelet",
+            {
+                "name": "Latup-net-wavelet (cũ)",
+                "description": "Mô hình 9 kênh wavelet đời đầu, cắt giữa 128³; giữ để so sánh.",
+                "checkpoint": ROOT / "outputs" / "best_latupnet_wavelet_region3_sigmoid_priority1.pth",
+                "service": ModelService,
             },
         ),
     ]
 )
-DEFAULT_MODEL_ID = "latup-net-wavelet"
+DEFAULT_MODEL_ID = "latupnet-a"
+THICK_SLICE_MODEL_ID = "latupnet-k1"
+THICK_SLICE_MM = 2.5  # K1 beats A from about 2-3 mm slice spacing (sparse benchmark, 5 folds)
 CHECKPOINT = MODEL_SPECS[DEFAULT_MODEL_ID]["checkpoint"]
 SAMPLE_DIR = ROOT / "BraTS20_Validation_031_t1ce.nii"
 MODALITIES = ("t1ce", "t2", "flair")
@@ -55,7 +63,7 @@ MAX_UPLOAD_BYTES = 160 * 1024 * 1024
 RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="TumorMesh Multi-Model Studio")
 model_services = {
-    model_id: ModelService(
+    model_id: spec["service"](
         spec["checkpoint"],
         model_id=model_id,
         model_name=spec["name"],
@@ -81,6 +89,15 @@ def get_case(case_id):
     if case is None:
         raise HTTPException(status_code=404, detail="Ca MRI không còn trong phiên làm việc.")
     return case
+
+
+def preview_with_recommendation(case):
+    """Preview plus the model to suggest: K1 when the axial (z) spacing marks a thick-slice scan."""
+    thick = case.spacing[2] > THICK_SLICE_MM
+    return {
+        **build_preview(case),
+        "recommended_model_id": THICK_SLICE_MODEL_ID if thick else DEFAULT_MODEL_ID,
+    }
 
 
 def valid_nifti_name(filename):
@@ -146,7 +163,7 @@ async def create_case(
         case_name = Path(t1ce.filename).name.split("_t1ce")[0] or f"case-{case_id}"
         case = load_case(case_id, case_name, paths)
         register_case(case)
-        return build_preview(case)
+        return preview_with_recommendation(case)
     except HTTPException:
         shutil.rmtree(case_dir, ignore_errors=True)
         raise
@@ -170,7 +187,7 @@ def load_sample():
     try:
         case = load_case(case_id, case_name, paths)
         register_case(case)
-        return build_preview(case)
+        return preview_with_recommendation(case)
     except Exception as error:
         raise HTTPException(status_code=400, detail=f"Không thể đọc ca mẫu: {error}") from error
 
@@ -200,7 +217,7 @@ def diagnose(case_id: str, model_id: str = DEFAULT_MODEL_ID):
             return model_services[model_id].diagnose(case)
     except RuntimeError as error:
         if "out of memory" in str(error).lower():
-            raise HTTPException(status_code=507, detail="GPU không đủ bộ nhớ để chạy volume 128³.") from error
+            raise HTTPException(status_code=507, detail="GPU không đủ bộ nhớ để chạy patch 128³.") from error
         raise HTTPException(status_code=500, detail=f"Inference thất bại: {error}") from error
     except Exception as error:
         raise HTTPException(status_code=500, detail=f"Inference thất bại: {error}") from error

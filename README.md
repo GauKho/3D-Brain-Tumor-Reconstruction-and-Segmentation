@@ -149,7 +149,13 @@ A local web application that segments a case from three NIfTI files and shows th
 
 ![TumorMesh Studio](docs/images/tumormesh-studio.png)
 
-> The Studio currently serves the earlier nine-channel models (`Latup-net-wavelet`, `Rel_ppo`), which use wavelet inputs and a 128³ centre crop. The models A and K1 above are not yet wired into the Studio.
+| Model in the Studio | Checkpoint | Use it for |
+|---|---|---|
+| **LATUPNet A** (default) | `outputs/latupnet_A_fold4_epoch100.pt` | Full 1 mm volumes, such as BraTS data |
+| **LATUPNet K1 (thick slices)** | `outputs/latupnet_K1_fold4_epoch100.pt` | Scans with thick axial slices (about 3 mm or more). Chosen automatically when the T1ce z spacing is above 2.5 mm |
+| Latup-net-wavelet (legacy) | `outputs/best_latupnet_wavelet_region3_sigmoid_priority1.pth` | Earlier nine-channel model with a 128³ centre crop, kept for comparison |
+
+A and K1 run exactly as in the evaluation above: brain-box preprocessing, sliding-window inference (128³ patches, 50 % overlap) and labels pasted back into the native grid. Both checkpoints come from fold 4, trained on the other four folds. Any fold would serve; the fold was not chosen by its test score. K1 receives a slice mask built from the z spacing and assumes the thick slices lie along the last image axis (axial for BraTS-oriented files).
 
 **Features**
 - **Input:** `T1ce`, `T2` and `FLAIR` NIfTI files from the same patient, checked for identical shape, affine and voxel spacing.
@@ -159,7 +165,7 @@ A local web application that segments a case from three NIfTI files and shows th
 
 **Run**
 
-1. Place the model files at `outputs/best_latupnet_wavelet_region3_sigmoid_priority1.pth` and `REL/working/working/best_model_rl_rel_ppo.pth`.
+1. Check that the checkpoints listed above are in `outputs/`. A missing checkpoint greys out its model.
 2. Start the server:
    ```bash
    python -m uvicorn webapp.app:app --host 127.0.0.1 --port 8000
@@ -167,11 +173,13 @@ A local web application that segments a case from three NIfTI files and shows th
    On Windows, `.\run_app.ps1` picks a free port between 8000 and 8010.
 3. Open `http://127.0.0.1:8000`. Do not open `webapp/static/index.html` directly.
 
+Inference on a GPU takes a few seconds. On a CPU, A or K1 takes about one minute per case (typically 8 sliding windows).
+
 | Method | Endpoint | Purpose |
 |---|---|---|
 | `GET` | `/api/status` | Available models and service status |
 | `POST` | `/api/cases` | Upload multipart `t1ce`, `t2`, `flair` |
-| `POST` | `/api/cases/{id}/diagnose?model_id=<id>` | Run a model (`latup-net-wavelet` or `rel-ppo`) |
+| `POST` | `/api/cases/{id}/diagnose?model_id=<id>` | Run a model (`latupnet-a`, `latupnet-k1` or `latup-net-wavelet`) |
 | `GET` | `/api/cases/{id}/slice?index=n` | Input MRI preview |
 | `GET` | `/api/cases/{id}/result-slice?axis=axial&index=n` | Segmentation overlay |
 | `GET` | `/api/cases/{id}/mesh` | 3D mesh data |
@@ -179,7 +187,7 @@ A local web application that segments a case from three NIfTI files and shows th
 
 **Troubleshooting**
 - **Port in use:** start uvicorn with another `--port`.
-- **A model is greyed out:** its file is missing from the path above.
+- **A model is greyed out:** its checkpoint is missing from `outputs/`.
 - **3D panel error (`reading 'precision'`):** the browser lost its WebGL context. Press `Ctrl+F5`, close older Studio tabs, or enable hardware acceleration.
 - **GPU out of memory:** close other GPU programs and run one inference at a time.
 
