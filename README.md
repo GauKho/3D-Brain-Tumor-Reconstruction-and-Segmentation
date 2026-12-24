@@ -28,6 +28,40 @@ All numbers come from the held-out fold of each split (5 folds, 368 cases). Each
 
 Mean ± SD across the five folds. On full volumes K1 costs about 0.01 Dice on TC and ET (paired tests over 368 cases: TC p ≈ 0.004, ET p ≈ 0.001), so A is the model of choice when a full 1 mm volume is available.
 
+**Starting point: the original notebook model.** The project began from a LATUPNet notebook (nine input channels: three MRI plus six wavelet channels; checkpoint from epoch 77; 128³ centre crop). It was scored on 73 validation cases from its own random split. That model is the *Latup-net-wavelet (legacy)* option in the web demo.
+
+| Original notebook model, 73 cases | Dice WT | Dice TC | Dice ET | HD95 WT / TC / ET (mm) |
+|---|---|---|---|---|
+| Notebook protocol (128³ centre crop, cases with infinite HD95 dropped) | 0.915 | 0.877 | 0.747 | 4.7 / 5.1 / 4.3 |
+| Same checkpoint and cases, scored with the protocol above | 0.893 | 0.855 | 0.728 | 6.6 / 6.5 / 26.1 |
+
+- **The protocol alone lowers Dice by about 0.02 in every region.** Same checkpoint, same 73 cases. HD95 ET jumps because false enhancing tumour on cases with no enhancing tumour is now scored at 373 mm instead of being dropped.
+- **The notebook numbers cannot be compared directly with the 5-fold table above.** They use different cases, a different protocol and a different number of epochs. Most of the remaining gap in WT/TC comes from the protocol change.
+
+**The notebook architecture against the new configurations (fold 0, 74 cases).** The original checkpoint cannot be scored on the new folds, because its random training split overlaps them. Instead, **B** is the notebook architecture (nine channels, wavelet input) retrained with the new pipeline. Every row below uses the same 74 held-out cases, the same protocol and 100 epochs.
+
+| Config | Inputs | Dice WT | Dice TC | Dice ET | Dice ET (68 true-ET cases) | HD95 WT / TC / ET (mm) |
+|---|---|---|---|---|---|---|
+| **B**: notebook architecture | 3 MRI + 6 wavelet | 0.898 | 0.868 | 0.762 | 0.814 | 6.08 / 5.46 / 28.29 |
+| **A** | T1ce, T2, FLAIR | 0.902 | 0.869 | **0.771** | **0.824** | 5.76 / 4.90 / **28.08** |
+| **K1** | + slice mask, sparse training, inter-slice loss | 0.900 | 0.870 | 0.764 | 0.816 | 5.77 / 5.30 / 28.20 |
+| A-aug | sparse training, inter-slice loss | **0.905** | 0.869 | 0.745 | 0.811 | **5.55** / **4.41** / 33.38 |
+| K0b | + slice mask, sparse training | 0.900 | **0.873** | 0.761 | 0.813 | 6.59 / 4.79 / 28.50 |
+
+Paired difference to B over the same cases (sign-flip permutation test, 20 000 permutations, uncorrected):
+
+| Config − B | Dice WT | Dice TC | Dice ET | Dice ET (true-ET cases) | HD95 TC (mm) |
+|---|---|---|---|---|---|
+| A | +0.004 (p = 0.17) | +0.001 | +0.009 (p = 0.50) | **+0.010 (p < 0.001)** | −0.56 (p = 0.71) |
+| K1 | +0.001 | +0.002 | +0.002 | +0.002 (p = 0.50) | −0.17 (p = 0.30) |
+| A-aug | **+0.006 (p = 0.03)** | +0.001 | −0.017 (p = 0.16) | −0.004 (p = 0.32) | −1.05 (p = 0.25) |
+| K0b | +0.002 | +0.005 (p = 0.16) | −0.001 | −0.001 | **−0.68 (p = 0.01)** |
+
+- **At 100 epochs, dropping the wavelet channels costs nothing on full volumes.** A matches B on WT and TC, and is better on ET in cases that contain enhancing tumour (+0.010, p < 0.001). A also needs no wavelet preprocessing and has a third of the input channels.
+- **The new configurations add sparse-slice robustness at no full-volume cost against the notebook architecture.** K1 and K0b are not significantly worse than B on any region, and K0b has a lower HD95 TC (p = 0.01). Their full-volume cost of about 0.01 ET (section above) is measured against A, not against B.
+- **B was not run on sparse slices.** The sparse gains are measured against A only.
+- Single fold (74 cases), so small differences are within noise.
+
 ### Sparse axial slices (A → K1, 368 cases)
 
 Only every *k*-th axial slice is kept (*k* in mm) and the volume is linearly interpolated back to 1 mm. *Thick* slices average the *k*-mm slab; *thin* slices sample the slice itself. Predictions are always scored against the full 1 mm labels.
@@ -48,12 +82,67 @@ Bold: K1 better than A with p < 0.05 (paired permutation test over 368 cases, un
 - The advantage grows with slice spacing and is larger for thick slices.
 - The break-even point is around 2–3 mm.
 
+### Comparison with published results on BraTS 2020
+
+> **Read with care.** The published numbers come from different splits, input modalities and scoring rules. None of them was re-run here. Treat this as context, not as a ranking.
+
+All values are DSC (%) / HD95 (mm). The *ET (true-ET cases)* column drops the 27 cases with no enhancing tumour in the reference. The BraTS convention scores a false-positive prediction on those cases at 373 mm, which is where most of our ET HD95 comes from. The papers below do not say how they scored such cases.
+
+**Full 1 mm volumes**
+
+| Method | Evaluation | Inputs | WT | TC | ET | ET (true-ET cases) |
+|---|---|---|---|---|---|---|
+| **A (ours)** | 5-fold CV, 368 cases, BraTS conventions | T1ce, T2, FLAIR | **89.88** / 7.90 | **84.53** / 6.98 | 75.23 / 28.80 | 80.31 / 4.82 |
+| **K1 (ours)** | same | same + slice mask | 89.62 / 8.24 | 83.71 / 8.19 | 74.00 / 29.85 | 79.28 / 4.86 |
+| LATUP-Net, original paper [1] | 5-fold CV | T1ce, T2, FLAIR | 88.41 | 83.82 | 73.67 | – |
+| Skinny [6] | reported in [2], Table 2 | – | 88.80 / 4.55 | 74.90 / 10.68 | 70.30 / 40.13 | – |
+| Original MVP U-Net [7] | same | – | 79.90 / 26.88 | 63.50 / 29.83 | 60.00 / 56.66 | – |
+| MTAU [8] | same | – | 72.00 / 20.81 | 61.00 / 24.22 | 59.00 / 38.87 | – |
+| Agravat et al. [9] | same | – | 88.20 / 6.23 | 83.20 / 6.99 | 78.20 / 29.27 | – |
+| Xu et al. [10] | same | – | 88.54 / 6.01 | 80.66 / 10.15 | 75.98 / 24.72 | – |
+
+LATUP-Net is the backbone used here. With the same three input channels, our retrained A scores slightly higher than the original paper under a stricter protocol (native space, empty-ET cases kept). The original paper reports Dice only in its abstract, so its HD95 is not listed.
+
+**Sparse axial slices (gap / thin slices only)**
+
+InterFrameNet [2] keeps the first and last slice of each window of *N* slices, so the kept slices are *N* − 1 slices apart. Each row below pairs window *N* with our spacing *k* = *N*: our input is one slice sparser than theirs, which works against us. Their baselines fill missing slices by averaging (*mean*), our A by linear interpolation. Our rows are the *thin* profile, which matches their setting. They use all four modalities and a random 70/10/20 split.
+
+| Spacing | Method | Inputs | WT | TC | ET | ET (true-ET cases) |
+|---|---|---|---|---|---|---|
+| N = 5 / k = 5 | SwinUNETR [3], mean | 4 modalities | 89.66 / 5.49 | 83.63 / 6.39 | 74.94 / 6.59 | – |
+| | SegResNet [4], mean | 4 modalities | 89.80 / 5.37 | 84.67 / 5.64 | 75.92 / 5.89 | – |
+| | InterFrameNet [2] | 4 modalities | **90.06** / 5.09 | **85.25** / 4.80 | **77.70** / 4.90 | – |
+| | A, interpolate (ours) | 3 modalities | 87.15 / 11.57 | 81.06 / 10.44 | 68.05 / 34.30 | 73.15 / 8.56 |
+| | K1 (ours) | 3 modalities | 88.83 / 8.23 | 82.03 / 7.86 | 69.77 / 30.28 | 74.70 / 5.32 |
+| N = 10 / k = 10 | SwinUNETR [3], mean | 4 modalities | 84.34 / 6.65 | 79.11 / 7.23 | 62.41 / 8.83 | – |
+| | SegResNet [4], mean | 4 modalities | 84.91 / 6.17 | 79.66 / 6.70 | 63.83 / 8.40 | – |
+| | InterFrameNet [2] | 4 modalities | **87.67** / 5.61 | **80.91** / 6.91 | **68.30** / 8.08 | – |
+| | A, interpolate (ours) | 3 modalities | 82.38 / 16.47 | 75.16 / 16.11 | 57.51 / 40.60 | 62.07 / 14.27 |
+| | K1 (ours) | 3 modalities | 85.54 / 10.32 | 78.09 / 9.99 | 60.69 / 34.70 | 64.90 / 10.09 |
+| N = 15 / k = 15 | SwinUNETR [3], mean | 4 modalities | 76.03 / 8.50 | 71.46 / 9.10 | 50.28 / 12.67 | – |
+| | SegResNet [4], mean | 4 modalities | 77.11 / 8.29 | 72.34 / 8.51 | 52.09 / 11.59 | – |
+| | InterFrameNet [2] | 4 modalities | **84.77** / 7.12 | **77.69** / 7.46 | **61.76** / 9.64 | – |
+| | A, interpolate (ours) | 3 modalities | 77.74 / 19.47 | 69.76 / 18.24 | 50.58 / 40.02 | 54.30 / 14.74 |
+| | K1 (ours) | 3 modalities | 80.97 / 12.44 | 72.73 / 12.42 | 52.60 / 35.60 | 56.18 / 11.06 |
+| N = 20 / k = 20 | SwinUNETR [3], mean | 4 modalities | 67.65 / 11.04 | 62.82 / 12.76 | 40.45 / 16.59 | – |
+| | SegResNet [4], mean | 4 modalities | 69.24 / 11.23 | 64.58 / 11.26 | 42.29 / 15.17 | – |
+| | InterFrameNet [2] | 4 modalities | **80.86** / 8.11 | **74.51** / 7.85 | **54.33** / 11.43 | – |
+| | A, interpolate (ours) | 3 modalities | 73.64 / 21.60 | 64.95 / 21.44 | 44.90 / 41.77 | 47.87 / 17.73 |
+| | K1 (ours) | 3 modalities | 76.74 / 14.95 | 67.95 / 14.32 | 46.75 / 36.37 | 49.86 / 11.90 |
+
+Our values are means over all 368 cases. [2] also reports UNETR [5] and nearest-slice copying, which score below the rows shown.
+
+- **InterFrameNet is best at every spacing.** K1 trails it by about 1–4 points of WT Dice, 3–7 points of TC and 8–9 points of ET.
+- **Against the retrained SwinUNETR and SegResNet baselines in [2], K1 gains as slices get sparser.** At k = 15 and 20 it is higher on all three regions (WT +3.9 and +7.5 points over SegResNet-mean). At k = 10 it is higher on WT only, with TC 1.6 and ET 3.1 points lower. At k = 5 it is lower on all three (WT −1.0, TC −2.6, ET −6.2). K1 uses three modalities, about 3 M parameters and input one slice sparser.
+- **HD95 is not comparable.** Ours follows the BraTS convention for empty cases and is measured in native space; [2] does not describe its convention. On true-ET cases our ET HD95 (5–12 mm) is in the same range as theirs.
+- **What [2] does not report and we do:** thick-slice profiles, surface Dice of the meshes, 5-fold cross-validation with paired tests, and parameter counts.
+
 ### What did not work
 
 | Idea | Outcome |
 |---|---|
 | SDF head on the full volume (implicit surfaces) | Lower Dice, and surface meshes no better than marching cubes on the predicted mask |
-| Six 3D wavelet energy channels (original LATUPNet input) | 3 MRI channels alone did better (fold 0, 30 epochs, all regions p < 0.01) |
+| Six 3D wavelet energy channels (original LATUPNet input) | 3 MRI channels alone did better at 30 epochs (fold 0, all regions p < 0.01). At 100 epochs the gap closes, except ET on true-ET cases (+0.010 for 3 channels, p < 0.001). See the fold-0 comparison above |
 | Volume threshold to remove false enhancing tumour | Chosen threshold varies 50–750 voxels across folds; over 5 folds it harmed more cases than it fixed |
 | Distance-weighted loss for slices far from acquired data (K2) | No gain over K1 |
 
@@ -195,14 +284,39 @@ Inference on a GPU takes a few seconds. On a CPU, A or K1 takes about one minute
 
 - Sparse acquisitions are **simulated** from 1 mm volumes, along the axial axis only, with a box slice profile. Real thick-slice scans can also differ in contrast, in-plane resolution and slice misregistration.
 - Training-time sparsification is applied to volumes normalised with all slices, while the benchmark normalises only the kept slices.
+- **Three of the four BraTS modalities are used** (T1ce, T2, FLAIR; native T1 is left out, as in the original LATUP-Net [1]). Most published BraTS methods, including all those in the sparse-slice comparison [2], use all four. Part of the gap to them may come from this, but the effect of adding T1 was not measured here.
 - Each configuration was trained once (one seed). Design choices were explored on fold 0, which is also one of the five test folds.
 - Enhancing tumour remains the weakest region. Almost every case without enhancing tumour (24–25 of 27) receives a false-positive prediction, which drives most of the ET Dice and HD95 error.
 
-## Acknowledgements and references
+## Acknowledgements
 
-- **BraTS:**
-  - B. H. Menze et al., "The Multimodal Brain Tumor Image Segmentation Benchmark (BRATS)," *IEEE TMI*, 34(10), 2015. doi:10.1109/TMI.2014.2377694
-  - S. Bakas et al., "Advancing The Cancer Genome Atlas glioma MRI collections with expert segmentation labels and radiomic features," *Scientific Data*, 4, 170117, 2017. doi:10.1038/sdata.2017.117
-  - S. Bakas et al., "Identifying the best machine learning algorithms for brain tumor segmentation, progression assessment, and overall survival prediction in the BRATS challenge," arXiv:1811.02629, 2018.
-- **Backbone:** E. J. Alwadee, X. Sun, Y. Qin, F. C. Langbein, "LATUP-Net: A Lightweight 3D Attention U-Net with Parallel Convolutions for Brain Tumor Segmentation," arXiv:2404.05911, 2024.
-- **Compute:** Kaggle GPU notebooks.
+- **Data:** BraTS 2020 [11]–[13]. We thank the challenge organisers and the contributing institutions. The data are used under the BraTS data usage terms and are not redistributed here; we used the Kaggle mirror [`awsaf49/brats20-dataset-training-validation`](https://www.kaggle.com/datasets/awsaf49/brats20-dataset-training-validation).
+- **Backbone:** the model architecture follows LATUP-Net [1]. We thank its authors for describing it in enough detail to reimplement.
+- **Software:** PyTorch, NumPy, SciPy, nibabel, scikit-image (marching cubes), PyWavelets, scikit-learn, FastAPI and Uvicorn; Three.js for the 3D view of the web demo.
+- **Compute:** all training and evaluation ran on free Kaggle GPU notebooks (2 × NVIDIA T4, 12-hour sessions).
+
+## References
+
+Numbers in square brackets match the citations in the comparison tables above. Results of [3]–[10] on BraTS 2020 are quoted from [2], not from the original papers.
+
+**Backbone and closest work**
+
+1. E. J. Alwadee, X. Sun, Y. Qin, F. C. Langbein, "LATUP-Net: A Lightweight 3D Attention U-Net with Parallel Convolutions for Brain Tumor Segmentation," arXiv:2404.05911, 2024.
+2. H. Yang, Y. Chen, X. Hu, S. Nelakuditi, Y. Tong, S. Ma, F. Guo, "Beyond Slice-by-Slice: 3D Lesion Segmentation via Cross-Frame Prediction" (InterFrameNet), in *Proc. ECAI 2025*, IOS Press, pp. 715 ff., 2025. doi:10.3233/FAIA250871
+
+**Methods in the comparison tables**
+
+3. A. Hatamizadeh, V. Nath, Y. Tang, D. Yang, H. R. Roth, D. Xu, "Swin UNETR: Swin Transformers for Semantic Segmentation of Brain Tumors in MRI Images," in *BrainLes 2021 (MICCAI workshop)*, Springer, pp. 272–284, 2022.
+4. A. Myronenko, "3D MRI Brain Tumor Segmentation Using Autoencoder Regularization" (SegResNet), in *BrainLes 2018 (MICCAI workshop)*, Springer, pp. 311–320, 2019.
+5. A. Hatamizadeh, Y. Tang, V. Nath, D. Yang, A. Myronenko, B. Landman, H. R. Roth, D. Xu, "UNETR: Transformers for 3D Medical Image Segmentation," in *Proc. IEEE/CVF WACV*, pp. 574–584, 2022.
+6. T. Tarasiewicz, M. Kawulok, J. Nalepa, "Lightweight U-Nets for Brain Tumor Segmentation" (Skinny), in *BrainLes 2020 (MICCAI workshop)*, Springer, pp. 3–14, 2021.
+7. C. Zhao, Z. Zhao, Q. Zeng, Y. Feng, "MVP U-Net: Multi-View Pointwise U-Net for Brain Tumor Segmentation," in *BrainLes 2020 (MICCAI workshop)*, Springer, pp. 93–103, 2021.
+8. N. Awasthi, R. Pardasani, S. Gupta, "Multi-Threshold Attention U-Net (MTAU) Based Model for Multimodal Brain Tumor Segmentation in MRI Scans," in *BrainLes 2020 (MICCAI workshop)*, Springer, pp. 168–178, 2021.
+9. R. R. Agravat, M. S. Raval, "3D Semantic Segmentation of Brain Tumor for Overall Survival Prediction," in *BrainLes 2020 (MICCAI workshop)*, Springer, pp. 215–227, 2021.
+10. J. H. Xu, W. P. K. Teng, X. J. Wang, A. Nürnberger, "A Deep Supervised U-Attention Net for Pixel-Wise Brain Tumor Segmentation," in *BrainLes 2020 (MICCAI workshop)*, Springer, pp. 278–289, 2021.
+
+**Dataset**
+
+11. B. H. Menze et al., "The Multimodal Brain Tumor Image Segmentation Benchmark (BRATS)," *IEEE Transactions on Medical Imaging*, 34(10), pp. 1993–2024, 2015. doi:10.1109/TMI.2014.2377694
+12. S. Bakas et al., "Advancing The Cancer Genome Atlas glioma MRI collections with expert segmentation labels and radiomic features," *Scientific Data*, 4, 170117, 2017. doi:10.1038/sdata.2017.117
+13. S. Bakas et al., "Identifying the Best Machine Learning Algorithms for Brain Tumor Segmentation, Progression Assessment, and Overall Survival Prediction in the BRATS Challenge," arXiv:1811.02629, 2018.
